@@ -223,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(self.server.sessions) >= MAX_SESSIONS:
             return self.respond(503)
         token = secrets.token_urlsafe(32)
-        self.server.sessions.add(token)
         response = ET.Element(f'{{{WEB}}}LogonResponse')
         ET.SubElement(response, f'{{{WEB}}}X-API-Session').text = token
-        return self.respond(200, document(response), f'{MEDIA}; type=LogonResponse')
+        self.respond(200, document(response), f'{MEDIA}; type=LogonResponse')
+        self.server.sessions.add(token)

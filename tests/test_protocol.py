@@ -133,6 +133,27 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(fixture.request('GET', CONSOLE, token=token)[0], 200)
             self.assertEqual(fixture.request('DELETE', LOGON, token=token)[0], 204)
 
+    def test_failed_logon_write_does_not_consume_capacity(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from hmc_sim.server import Handler
+
+        class BrokenWriter:
+            def write(self, data):
+                raise BrokenPipeError('controlled response write failure')
+
+        body = (f'<LogonRequest xmlns="{WEB}"><UserID>fixture-user</UserID>'
+                '<Password>fixture-password</Password></LogonRequest>').encode()
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(sessions=set(), credentials={
+            'user': b'fixture-user', 'password': b'fixture-password'})
+        handler.rfile, handler.wfile = BytesIO(body), BrokenWriter()
+        handler.request_version, handler.command = 'HTTP/1.1', 'PUT'
+        handler.requestline, handler.path = 'PUT logon', LOGON
+        with self.assertRaises(BrokenPipeError):
+            handler.logon(len(body))
+        self.assertFalse(bool(handler.server.sessions), 'failed response allocated a token')
+
     def test_partial_readiness_is_bounded(self):
         read_fd, write_fd = os.pipe()
         try:
