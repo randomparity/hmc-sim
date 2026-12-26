@@ -75,11 +75,11 @@ A read changes no resource state. S/L/V identity and parentage are shared across
 | R1: every CLI command, session setup | PUT `web/Logon` | Content-Type W(LogonRequest), Accept W(LogonResponse); namespaced `LogonRequest`, `UserID`, `Password` with synthetic configured values. | 200 W(LogonResponse), XML `X-API-Session` text; create a session. | Invalid credentials 403 (A); malformed XML/fields 400. D [D2], C [C4]. `F-LOGON`: verified TLS CLI parses token; wrong credentials get no session. |
 | R2: every CLI command, teardown | DELETE `web/Logon` | Accept W; current token; no body. | 204 empty (A); invalidate only that token. C also accepts 200/202 [C4]. | Missing/invalidated token 403. D [D2], [D7], C [C4]. `F-LOGOFF`: replay old token fails while another token and J remain usable. |
 | R3: `console info` | GET `uom/ManagementConsole` | Accept U(ManagementConsole). | 200 U(ManagementConsole), Atom feed with M; no mutation. | Bad session 403. D [D3], C [C5], [C9], A field minimum above. `F-CONSOLE`. |
-| R4: `systems list`; selection for scoped/fleet reads | GET `uom/ManagedSystem/quick/All` | Accept `*/*`; no body. | 200 `application/json`, array of system summary objects; no mutation. | Lowercase `quick/all` rejected with 400 (O/A); typed U Accept 406 (C/A). O [C3], C [C5]; D contradiction [D1]. `F-SYSTEM`, `F-CASE`: uppercase works, lowercase does not alias it. |
+| R4: `systems list`; selection for scoped/fleet reads | GET `uom/ManagedSystem/quick/All` | Accept `*/*`; no body. | 200 `application/json`, array of system summary objects; no mutation. | Lowercase `quick/all` rejected with 400 (O/A); typed U Accept 406 (C/A). O [C3], C [C5]; D property-discovery distinction [D1]. `F-SYSTEM`, `F-CASE`: uppercase works, lowercase does not alias it. |
 | R5: `systems list` detail | GET `uom/ManagedSystem/{S}` | Accept U(ManagedSystem). | 200 U(ManagedSystem), Atom entry S. | Unknown S 404. D [D8], C [C5], [C10], A seed shape. `F-SYSTEM`: direct and summary fields agree. |
 | R6: scoped `lpars list` | GET `uom/ManagedSystem/{S}/LogicalPartition` | Accept U(LogicalPartition). | 200 U(LogicalPartition), Atom feed containing L. | Unknown S 404. D [D4], C [C11], [C14], A seed shape. `F-PARENT`: L is on S with the same state as R7/R8/R10. |
 | R7: fleet `lpars list` | GET `uom/LogicalPartition/quick/All` | Accept `*/*`; no body. | 200 `application/json`, array including L with placeable `AssociatedManagedSystem`; no mutation. | Typed U Accept 406 (A); unsupported spelling 404 (A). C [C12], A array/seed; D1 generic spelling does not establish this route's implementation. `F-FLEET`: uses bulk path and returns L, with no missing/unreadable parent. |
-| R8: `lpars show` / UUID resolution for power | GET `uom/LogicalPartition/{L}` | Accept U(LogicalPartition). | 200 U(LogicalPartition), Atom entry L. | Unknown L 404; V under LogicalPartition also 404 (C [C21]). D [D4], C [C11], [C14]. `F-DIRECT`: UUID-selected show matches scoped/fleet L and its parent S. |
+| R8: UUID-selected `lpars show` | GET `uom/LogicalPartition/{L}` | Accept U(LogicalPartition). | 200 U(LogicalPartition), Atom entry L. | Unknown L 404; V under LogicalPartition also 404 (C [C21]). D [D4], C [C11], [C14]. `F-DIRECT`: UUID-selected show matches scoped/fleet L and its parent S. |
 | R9: scoped/fleet `vios list` | GET `uom/ManagedSystem/{S}/VirtualIOServer` | Accept U(VirtualIOServer). | 200 U(VirtualIOServer), Atom feed containing V. | Unknown S 404. C [C13], [C21], A seed. `F-VIOS`: fleet selects S from R4 and reads this path, preserving V/S. |
 | R10: `lpars state`, ordinary PowerOn guard/readback | GET `uom/LogicalPartition/{L}/quick/PartitionState` | Accept `*/*`; no body. | 200 `application/json`, JSON-quoted string, e.g. `"not activated"`, `"running"`, `"error"`; no mutation. | Unknown L 404; typed U Accept 406 (C/A). D [D4], O [C2] P10/N4, C [C6], [C16]. `F-STATE`: decoded state matches XML/bulk; quoted bytes are valid JSON. |
 | R11: `lpars power-on {L} --wait --yes` | PUT `uom/LogicalPartition/{L}/do/PowerOn` | Content-Type W(JobRequest), Accept Atom; OperationName PowerOn, GroupName LogicalPartition, ordinary parameters below. | 200 Atom, JobResponse NOT_STARTED, stable J and distinct Atom id; allocate job, then asynchronous state transition. C also accepts 201/202 [C17]. | Unknown L 404; bad request 400. D [D6], O [C2] P1, C [C7], [C16], [C17]. `F-ON`: guard, submit, poll, fresh read show activation; repeat ordinary activation while running submits no job. |
@@ -108,18 +108,22 @@ A refusal in this table allocates no session/job and changes no LPAR state.
 | E5 | Unsupported Content-Type: 415; unacceptable Accept: 406. | D [D7] for 415; C [C5], [C6] for quick typed Accept; A remaining negotiation. | `F-MEDIA`: valid-body wrong media fails; R4/R10 typed U Accept does not silently succeed. |
 | E6 | Atom entry UUID used as a job handle is refused, never resolves J. | O [C2] P4: 406 with W, 400 with no Accept; C [C15]. A simulator selects those forms. | `F-WRONG-JOB-ID`: compare J read success with entry-UUID rejection, including before deletion. |
 
-Contradictions are explicit comparison questions, not interchangeable aliases:
+Contradictions and distinctions are explicit comparison questions, not interchangeable aliases:
 
-- **D/O/C:** D1 spells generic bulk suffix `quick/all`; O in ADR 0138 reports
-  `ManagedSystem/quick/All` works and lowercase returns 400 on that observed level. C uses
-  uppercase with `Accept: */*`. Select that C/O path; do not claim all firmware shares it.
+- **D/O/C:** D1 spells `quick/all` for a list of defined quick properties of a type,
+  not an array of resource instances. O in ADR 0138 reports an instance array from
+  `ManagedSystem/quick/All`, with lowercase returning 400 on that level. C requests the
+  uppercase instance array with `Accept: */*`. Compare both case and meaning; D1 does not
+  establish an equivalent bulk route or alias on other firmware.
 - **D/C/O:** D5's status-resource method table says PUT while its prose says poll by JobID;
   C and O use GET to read, PUT on the `do/` path to submit, DELETE to clean up. Follow C/O
   for these rows and verify the documentation discrepancy during an authorized comparison.
-- **O/C:** API patterns P2 says the read entry id stays stable, while `jobs/core.py` comments
-  describe a changing read UUID. Neither makes it a stable handle. A chooses a submission
-  UUID distinct from a stable read UUID and a canonical JobID SELF path; malformed `nulljobs`
-  and trailing read-UUID links are not required output. Compare those forms separately.
+- **O/C:** API patterns P2 says the read entry id stays stable and differs from the
+  submission id. `jobs/core.py` describes a changing UUID suffix on the read SELF link,
+  a separate field; those claims do not directly contradict one another. Neither Atom id
+  nor SELF suffix replaces J. A chooses distinct submission/read entry UUIDs, a stable read
+  entry id and a canonical JobID SELF path; malformed `nulljobs` and trailing SELF UUIDs
+  are not required output. Compare these three identifier fields separately.
 - **O:** P7 reports a failed job with returnCode 1; P43 reports returnCode 0 for a failure.
   The status/diagnostic and post-job state govern assertions; returnCode alone proves nothing.
 - **O/C:** the quick reader docstring calls its result plain text; P10/N4 record JSON-quoted
@@ -140,6 +144,11 @@ C/O semantics. Submission
 returns NOT_STARTED; subsequent polls expose RUNNING then a terminal result. No hardware
 latency is claimed. Job/state transitions continue after a session ends, and the server
 process persists across CLI invocations. Restart creates the seed with no jobs/sessions.
+
+For this bounded CLI trace, select L by UUID without `--system` for show, state and power,
+and keep the default ownership guard off in isolated settings. Power resolution returns that
+UUID locally: ordinary PowerOn next reads R10, while PowerOff proceeds to R12. R8 belongs
+to show, not an extra power-resolution read [C22], [C23]. Scoped inventory still uses S.
 
 1. **Successful power cycle, `F-CYCLE`:** verified TLS logon → console info → systems list →
    scoped/fleet lpars list → UUID-selected lpars show/state → vios list. Assert S/L/V, parentage
@@ -229,4 +238,5 @@ D references identify the public pages of the retained snapshots; upstream text 
 [C19]: https://github.com/randomparity/hmcpctl/blob/65db2d3f782fe48074b32210c5839ea3fee66981/tests/lpar/test_power.py#L1102-L1128
 [C20]: https://github.com/randomparity/hmcpctl/blob/65db2d3f782fe48074b32210c5839ea3fee66981/docs/live-testing.md
 [C21]: https://github.com/randomparity/hmcpctl/blob/65db2d3f782fe48074b32210c5839ea3fee66981/src/hmcpctl/client/client_systems.py#L388-L415
-[C22]: https://github.com/randomparity/hmcpctl/blob/65db2d3f782fe48074b32210c5839ea3fee66981/src/hmcpctl/operations/lpar/activation.py#L451-L471
+[C22]: https://github.com/randomparity/hmcpctl/blob/65db2d3f782fe48074b32210c5839ea3fee66981/src/hmcpctl/operations/lpar/activation.py#L338-L535
+[C23]: https://github.com/randomparity/hmcpctl/blob/65db2d3f782fe48074b32210c5839ea3fee66981/src/hmcpctl/resource_identity.py#L225-L237
