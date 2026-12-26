@@ -13,7 +13,7 @@ for the simulator and unverified on hardware. Combined labels retain these separ
 The matrix selects a simulator response even where C accepts additional status codes.
 Named assertions below are future acceptance checks, not tests executed by this issue.
 
-IBM sources D1–D8 are retained POWER10/POWER11 snapshots captured 2026-08-22. D1 was updated
+IBM sources D1–D9 are retained POWER10/POWER11 snapshots captured 2026-08-22. D1 was updated
 2025-03-26; the POWER11 pages were updated 2026-07-14. These are documentation generations,
 not evidence that a specific firmware implements a behavior. [The reference inventory][C1]
 records snapshot identities and coverage, separately from verification maturity.
@@ -134,7 +134,9 @@ with PartitionID 2 and state `running`. Generate synthetic UUID-shaped S/L/V/M a
 job entry UUIDs; use no copied device IDs. Both L and V belong to S. JSON and XML project
 these same resources; neither a new session nor a representation read reseeds them.
 
-The following are A deterministic schedules chosen to exercise C/O semantics. Submission
+Choose one built-in outcome at process startup: successful cycle, terminal job failure, or
+nominal job success with failed partition. The following A deterministic schedules exercise
+C/O semantics. Submission
 returns NOT_STARTED; subsequent polls expose RUNNING then a terminal result. No hardware
 latency is claimed. Job/state transitions continue after a session ends, and the server
 process persists across CLI invocations. Restart creates the seed with no jobs/sessions.
