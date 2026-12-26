@@ -179,7 +179,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(400)
         media = UOM_MEDIA if self.path == CONSOLE else MEDIA
         kind = 'ManagementConsole' if self.path == CONSOLE else ('LogonResponse' if logon else None)
-        if not accepts(self.headers.get('Accept', '*/*'), media, kind):
+        accept = ','.join(self.headers.get_all('Accept', ['*/*']))
+        if not accepts(accept, media, kind):
             return self.respond(406)
         if logon:
             if not media_matches(self.headers.get('Content-Type', ''), MEDIA, 'LogonRequest'):

@@ -124,6 +124,15 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(fixture.logon()[0], 503)
             self.assertEqual(fixture.request('GET', CONSOLE, token=token)[0], 200)
 
+    def test_repeated_accept_fields_do_not_invalidate_session(self):
+        with running() as fixture:
+            token = fixture.token()
+            response = fixture.request('DELETE', LOGON, token=token, headers={
+                'Accept': '*/*', 'accept': f'{MEDIA};q=0'})
+            self.assertEqual(response[0], 406)
+            self.assertEqual(fixture.request('GET', CONSOLE, token=token)[0], 200)
+            self.assertEqual(fixture.request('DELETE', LOGON, token=token)[0], 204)
+
     def test_partial_readiness_is_bounded(self):
         read_fd, write_fd = os.pipe()
         try:
