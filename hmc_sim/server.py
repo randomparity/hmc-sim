@@ -199,13 +199,16 @@ class Handler(BaseHTTPRequestHandler):
             root = ET.fromstring(text)
             if root.tag != f'{{{WEB}}}LogonRequest':
                 raise ValueError
+            for name in ('UserID', 'Password'):
+                if len(list(root.iter(f'{{{WEB}}}{name}'))) != 1:
+                    raise ValueError
             fields = {}
             for child in root:
                 if child.tag == f'{{{WEB}}}Metadata':
                     continue
                 if child.tag not in (f'{{{WEB}}}UserID', f'{{{WEB}}}Password'):
                     raise ValueError
-                if child.tag in fields or len(child) or not child.text:
+                if len(child) or not child.text:
                     raise ValueError
                 fields[child.tag] = child.text
             user, password = fields[f'{{{WEB}}}UserID'], fields[f'{{{WEB}}}Password']

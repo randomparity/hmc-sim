@@ -108,6 +108,22 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(restarted.request('GET', CONSOLE, token=tokens[-1])[0], 403)
             self.assertEqual(restarted.request('GET', CONSOLE, token=restarted.token())[0], 200)
 
+    def test_metadata_cannot_hide_duplicate_credentials(self):
+        with running() as fixture:
+            token = fixture.token()
+            for name in ('UserID', 'Password'):
+                root = ET.fromstring(fixture.body())
+                metadata = root.find(f'{{{WEB}}}Metadata')
+                ET.SubElement(metadata, f'{{{WEB}}}{name}').text = 'hidden-value'
+                body = ET.tostring(root, encoding='utf-8')
+                response = fixture.request('PUT', LOGON, body, headers={
+                    'Content-Type': f'{MEDIA}; type=LogonRequest'})
+                self.assertEqual(response[0], 400)
+            for _ in range(127):
+                self.assertTrue(fixture.token())
+            self.assertEqual(fixture.logon()[0], 503)
+            self.assertEqual(fixture.request('GET', CONSOLE, token=token)[0], 200)
+
     def test_partial_readiness_is_bounded(self):
         read_fd, write_fd = os.pipe()
         try:
