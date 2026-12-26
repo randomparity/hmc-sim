@@ -2,10 +2,8 @@
 
 ## Scope and authority
 
-Implement the complete Expected and Proposed approach of #3 under frozen scope
-q3-340eb284. P1 approved its unchanged exclusions; A1 and accepted ADR 0001 select
-Python 3.11+ standard library and verified disposable OpenSSL TLS. Contract R1–R3 and
-applicable E1–E5 govern behavior. Inventory #4, jobs #5, activation failures #6,
+Implement #3 Expected and Proposed approach under frozen q3-340eb284, A1 and ADR 0001.
+Contract R1–R3 and applicable E1–E5 govern behavior. Inventory #4, jobs #5, activation failures #6,
 consumer edits, live qualification and features outside epic #1 retain their named owners.
 [ADR 0002](../../adr/0002-session-boundary.md) records the selected session boundary.
 No runtime exists to migrate; the new module owns this criterion-linked boundary.
