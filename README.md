@@ -11,6 +11,7 @@ Python standard library. From the repository root, run this in a shell with Open
 
 ```sh
 (
+  set -e
   unset TMPDIR
   umask 077
   runtime=$(mktemp -d)
