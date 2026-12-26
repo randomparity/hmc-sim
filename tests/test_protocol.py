@@ -1,0 +1,140 @@
+"""Protocol proofs use real TLS sockets and the standalone process."""
+
+import json
+import os
+import socket
+import ssl
+import subprocess
+import tempfile
+import unittest
+from xml.etree import ElementTree as ET
+
+from support import CONSOLE, LOGON, MEDIA, WEB, Fixture, readiness, running
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_console_and_independent_session_lifetimes(self):
+        with running() as fixture:
+            first, second = fixture.token(), fixture.token()
+            self.assertTrue(first and second and first != second)
+            status, headers, body = fixture.request('GET', CONSOLE, token=first, headers={
+                'Accept': 'application/vnd.ibm.powervm.uom+xml; type=ManagementConsole'})
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['Content-Type'],
+                             'application/vnd.ibm.powervm.uom+xml; type=ManagementConsole')
+            root = ET.fromstring(body)
+            ns = {'a': 'http://www.w3.org/2005/Atom',
+                  'u': 'http://www.ibm.com/xmlns/systems/power/firmware/uom/mc/2012_10/'}
+            self.assertEqual(len(root.findall('a:entry', ns)), 1)
+            name = root.findtext('.//u:ManagementConsoleName', namespaces=ns)
+            self.assertEqual(name, 'console-M1')
+            self.assertEqual(root.findtext('.//u:VersionInfo/u:Version', namespaces=ns), '10')
+            self.assertEqual(root.findtext('.//u:VersionInfo/u:Release', namespaces=ns), '3')
+            link = root.find('.//u:ManagedSystems/u:link', ns)
+            self.assertTrue(link.attrib['href'].endswith('33333333-3333-4333-8333-333333333333'))
+            self.assertEqual(fixture.request('DELETE', LOGON, token=first)[::2], (204, b''))
+            for token in (None, 'invalid-token', first):
+                for method, path in [('GET', CONSOLE), ('DELETE', LOGON), ('PUT', '/unknown')]:
+                    self.assertEqual(fixture.request(method, path, token=token)[0], 403)
+            self.assertEqual(fixture.request('GET', CONSOLE, token=second)[0], 200)
+            self.assertEqual(fixture.logon(password='wrong-password')[0], 403)
+            self.assertEqual(fixture.logon(user='wrong-user')[0], 403)
+            log = fixture.log.read_text()
+            secrets = (first, second, fixture.credentials['password'], 'wrong-password', '<Logon')
+            for secret in secrets:
+                self.assertFalse(secret in log, 'sensitive value appeared in server diagnostics')
+
+    def test_xml_framing_negotiation_and_routing_rejections(self):
+        with running() as fixture:
+            token = fixture.token()
+            valid = fixture.body()
+            headers = {'Content-Type': f'{MEDIA}; type=LogonRequest'}
+            bad = [b'<broken', valid.replace(b'LogonRequest', b'WrongRoot'),
+                   valid.replace(b'UserID', b'Unknown'),
+                   valid.replace(b'</ns0:LogonRequest>',
+                                 b'<ns0:UserID>x</ns0:UserID></ns0:LogonRequest>'),
+                   valid.replace(b'<ns0:Password>', b'<ns0:Password><ns0:x/>'),
+                   b'<!DOCTYPE x [<!ENTITY e "secret">]>' + valid,
+                   valid.decode().encode('utf-16'), b'']
+            for body in bad:
+                with self.subTest(case=bad.index(body)):
+                    self.assertEqual(fixture.request('PUT', LOGON, body, headers=headers)[0], 400)
+            self.assertEqual(fixture.request('PUT', LOGON, b'x' * 16385, headers=headers)[0], 413)
+            for extra in ({'Content-Length': '-1'}, {'Content-Length': 'bad'},
+                          {'Transfer-Encoding': 'chunked'}):
+                status = fixture.request('PUT', LOGON, b'', headers=headers | extra)[0]
+                self.assertEqual(status, 400)
+            wrong_media = fixture.request('PUT', LOGON, valid,
+                                          headers={'Content-Type': 'text/xml'})
+            self.assertEqual(wrong_media[0], 415)
+            wrong_accept = fixture.request('PUT', LOGON, valid,
+                                           headers=headers | {'Accept': 'text/plain'})
+            self.assertEqual(wrong_accept[0], 406)
+            for accept in ('text/plain', 'application/vnd.ibm.powervm.uom+xml;q=0',
+                           'application/vnd.ibm.powervm.uom+xml;q=0, */*;q=0.8'):
+                rejected = fixture.request('GET', CONSOLE, token=token,
+                                           headers={'Accept': accept})
+                self.assertEqual(rejected[0], 406)
+            self.assertEqual(fixture.request('POST', CONSOLE, token=token)[0], 405)
+            self.assertEqual(fixture.request('PATCH', LOGON, token=token)[0], 405)
+            self.assertEqual(fixture.request('GET', '/unknown?secret=hidden', token=token)[0], 404)
+            self.assertEqual(fixture.request('GET', CONSOLE, b'x', token=token)[0], 400)
+            self.assertEqual(fixture.request('GET', CONSOLE, token=token)[0], 200)
+            rejected = fixture.request('GET', CONSOLE)
+            self.assertEqual(rejected[1]['Content-Type'], f'{MEDIA}; type=HttpErrorResponse')
+            error = ET.fromstring(rejected[2])
+            self.assertEqual(error.tag, f'{{{WEB}}}HttpErrorResponse')
+            self.assertEqual(error.findtext(f'{{{WEB}}}HTTPStatus'), '403')
+            self.assertTrue(error.findtext(f'{{{WEB}}}Message'))
+            self.assertEqual(fixture.logon()[0], 200)
+            self.assertFalse('hidden' in fixture.log.read_text(), 'request target leaked')
+
+    def test_wrong_trust_and_stalled_handshake_are_bounded(self):
+        with running() as fixture:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                fixture.request('GET', CONSOLE, context=ssl.create_default_context())
+            with socket.create_connection(('127.0.0.1', fixture.port), timeout=5) as raw:
+                self.assertEqual(raw.recv(1), b'')
+            self.assertEqual(fixture.request('GET', CONSOLE, token=fixture.token())[0], 200)
+
+    def test_sessions_are_bounded_and_restart_discards_tokens(self):
+        with running() as fixture:
+            tokens = [fixture.token() for _ in range(128)]
+            self.assertEqual(len(set(tokens)), 128)
+            self.assertEqual(fixture.logon()[0], 503)
+            self.assertEqual(fixture.request('DELETE', LOGON, token=tokens[0])[0], 204)
+            self.assertEqual(fixture.logon()[0], 200)
+        with running() as restarted:
+            self.assertEqual(restarted.request('GET', CONSOLE, token=tokens[-1])[0], 403)
+            self.assertEqual(restarted.request('GET', CONSOLE, token=restarted.token())[0], 200)
+
+    def test_partial_readiness_is_bounded(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, b'{')
+            with os.fdopen(read_fd, 'rb') as stream:
+                with self.assertRaisesRegex(AssertionError, 'deadline'):
+                    readiness(stream, seconds=0.05)
+        finally:
+            os.close(write_fd)
+
+    def test_startup_rejects_bad_configuration_and_bind_failure(self):
+        with tempfile.TemporaryDirectory(prefix='hmc-sim-startup-') as directory:
+            fixture = Fixture(directory)
+            with socket.socket() as occupied:
+                occupied.bind(('127.0.0.1', 0))
+                cases = [('--host', '0.0.0.0'), ('--host', 'fixture.invalid'),
+                         ('--port', '-1'), ('--cert', str(fixture.root / 'missing')),
+                         ('--port', str(occupied.getsockname()[1]))]
+                for extra in cases:
+                    result = subprocess.run(fixture.command(*extra), cwd=fixture.root,
+                                            env=fixture.environment(), capture_output=True,
+                                            text=True, timeout=5)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('startup:', result.stderr)
+                    self.assertNotIn(directory, result.stderr)
+            fixture.credentials_path.write_text(json.dumps({'user': '\ud800', 'password': 'x'}))
+            result = subprocess.run(fixture.command(), cwd=fixture.root,
+                                    env=fixture.environment(), capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2)

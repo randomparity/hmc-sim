@@ -1,0 +1,225 @@
+"""Bounded loopback-only HTTPS session and console fixture."""
+
+import hmac
+import secrets
+import socket
+import sys
+import threading
+from email.message import Message
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
+from xml.etree import ElementTree as ET
+
+WEB = 'http://www.ibm.com/xmlns/systems/power/firmware/web/mc/2012_10/'
+UOM = 'http://www.ibm.com/xmlns/systems/power/firmware/uom/mc/2012_10/'
+ATOM = 'http://www.w3.org/2005/Atom'
+MEDIA = 'application/vnd.ibm.powervm.web+xml'
+UOM_MEDIA = 'application/vnd.ibm.powervm.uom+xml'
+LOGON = '/rest/api/web/Logon'
+CONSOLE = '/rest/api/uom/ManagementConsole'
+CONSOLE_ID = '44444444-4444-4444-8444-444444444444'
+SYSTEM_ID = '33333333-3333-4333-8333-333333333333'
+MAX_BODY = 16384
+MAX_SESSIONS = 128
+REQUEST_SECONDS = 3
+
+
+def document(root):
+    return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+
+def console_feed():
+    feed = ET.Element(f'{{{ATOM}}}feed')
+    entry = ET.SubElement(feed, f'{{{ATOM}}}entry')
+    ET.SubElement(entry, f'{{{ATOM}}}id').text = f'urn:uuid:{CONSOLE_ID}'
+    ET.SubElement(entry, f'{{{ATOM}}}title').text = 'ManagementConsole'
+    ET.SubElement(entry, f'{{{ATOM}}}link', rel='SELF', href=f'{CONSOLE}/{CONSOLE_ID}')
+    content = ET.SubElement(entry, f'{{{ATOM}}}content', type='application/vnd.ibm.powervm.uom+xml')
+    resource = ET.SubElement(content, f'{{{UOM}}}ManagementConsole')
+    ET.SubElement(resource, f'{{{UOM}}}ManagementConsoleName').text = 'console-M1'
+    version = ET.SubElement(resource, f'{{{UOM}}}VersionInfo')
+    ET.SubElement(version, f'{{{UOM}}}Version').text = '10'
+    ET.SubElement(version, f'{{{UOM}}}Release').text = '3'
+    ET.SubElement(version, f'{{{UOM}}}ServicePack').text = '0'
+    ET.SubElement(resource, f'{{{UOM}}}NetworkInterfaces')
+    systems = ET.SubElement(resource, f'{{{UOM}}}ManagedSystems')
+    ET.SubElement(systems, f'{{{UOM}}}link', rel='related',
+                  href=f'/rest/api/uom/ManagedSystem/{SYSTEM_ID}')
+    return document(feed)
+
+
+def media_matches(value, expected, kind=None):
+    message = Message()
+    message['Content-Type'] = value
+    return (message.get_content_type() == expected
+            and (kind is None or message.get_param('type') == kind))
+
+
+def accepts(value, expected, kind=None):
+    matches = []
+    for part in value.split(','):
+        message = Message()
+        message['Content-Type'] = part.strip()
+        try:
+            quality = float(message.get_param('q', '1'))
+        except ValueError:
+            continue
+        media = message.get_content_type()
+        typed = message.get_param('type')
+        if (0 <= quality <= 1 and media in (expected, 'application/*', '*/*')
+                and (typed is None or typed == kind)):
+            specificity = (2 if media == expected else int(media == 'application/*'))
+            matches.append((specificity, int(typed is not None), quality))
+    return max(matches, default=(0, 0, 0))[2] > 0
+
+
+class Server(TCPServer):
+    allow_reuse_address = False
+
+    def __init__(self, address, context, credentials):
+        self.context = context
+        self.credentials = credentials
+        self.sessions = set()
+        self.feed = console_feed()
+        if ':' in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, Handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(REQUEST_SECONDS)
+        try:
+            connection = self.context.wrap_socket(
+                connection, server_side=True, do_handshake_on_connect=False)
+        except BaseException:
+            connection.close()
+            raise
+        return connection, address
+
+    def process_request(self, request, address):
+        def expire():
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The completed request may have already closed its socket.
+        timer = threading.Timer(REQUEST_SECONDS, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            super().process_request(request, address)
+        finally:
+            timer.cancel()
+
+    def handle_error(self, request, client_address):
+        print('request failed', file=sys.stderr, flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.0'
+
+    def log_message(self, *args):
+        pass  # Base logs include untrusted request targets and headers.
+
+    def send_error(self, code, message=None, explain=None):
+        self.respond(code)
+
+    def respond(self, code, body=None, media=MEDIA):
+        if body is None:
+            media = f'{MEDIA}; type=HttpErrorResponse'
+            root = ET.Element(f'{{{WEB}}}HttpErrorResponse')
+            ET.SubElement(root, f'{{{WEB}}}HTTPStatus').text = str(code)
+            ET.SubElement(root, f'{{{WEB}}}Message').text = 'Request rejected'
+            body = document(root)
+        self.send_response(code)
+        self.send_header('Content-Type', media)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        if getattr(self, 'command', '') != 'HEAD':
+            self.wfile.write(body)
+        method = getattr(self, 'command', '')
+        method = method if method in ('GET', 'PUT', 'DELETE', 'POST', 'HEAD') else 'OTHER'
+        route = {LOGON: 'logon', CONSOLE: 'console'}.get(getattr(self, 'path', ''), 'unknown')
+        print(f'{method} {route} {code}', file=sys.stderr, flush=True)
+        self.close_connection = True
+
+    def __getattr__(self, name):
+        if name.startswith('do_'):
+            return self.dispatch
+        raise AttributeError(name)
+
+    def dispatch(self):
+        try:
+            self.route()
+        except OSError:
+            self.close_connection = True
+
+    def route(self):
+        logon = self.path == LOGON and self.command == 'PUT'
+        tokens = self.headers.get_all('X-API-Session', [])
+        if not logon and (len(tokens) != 1 or tokens[0] not in self.server.sessions):
+            return self.respond(403)
+        if self.path not in (LOGON, CONSOLE):
+            return self.respond(404)
+        expected = ('PUT', 'DELETE') if self.path == LOGON else ('GET',)
+        if self.command not in expected:
+            return self.respond(405)
+        if self.headers.get('Transfer-Encoding') is not None:
+            return self.respond(400)
+        lengths = self.headers.get_all('Content-Length', [])
+        if len(lengths) > 1 or (lengths and not lengths[0].isascii()):
+            return self.respond(400)
+        text = lengths[0] if lengths else '0'
+        if not text.isdecimal() or len(text) > 9:
+            return self.respond(400)
+        size = int(text)
+        if size > MAX_BODY:
+            return self.respond(413)
+        if not logon and size:
+            return self.respond(400)
+        media = UOM_MEDIA if self.path == CONSOLE else MEDIA
+        kind = 'ManagementConsole' if self.path == CONSOLE else ('LogonResponse' if logon else None)
+        if not accepts(self.headers.get('Accept', '*/*'), media, kind):
+            return self.respond(406)
+        if logon:
+            if not media_matches(self.headers.get('Content-Type', ''), MEDIA, 'LogonRequest'):
+                return self.respond(415)
+            return self.logon(size)
+        if self.command == 'DELETE':
+            self.server.sessions.remove(tokens[0])
+            return self.respond(204, b'', 'text/plain')
+        return self.respond(200, self.server.feed, f'{media}; type=ManagementConsole')
+
+    def logon(self, size):
+        body = self.rfile.read(size)
+        try:
+            text = body.decode('utf-8')
+            if len(body) != size or '<!' in text:
+                raise ValueError
+            root = ET.fromstring(text)
+            if root.tag != f'{{{WEB}}}LogonRequest':
+                raise ValueError
+            fields = {}
+            for child in root:
+                if child.tag == f'{{{WEB}}}Metadata':
+                    continue
+                if child.tag not in (f'{{{WEB}}}UserID', f'{{{WEB}}}Password'):
+                    raise ValueError
+                if child.tag in fields or len(child) or not child.text:
+                    raise ValueError
+                fields[child.tag] = child.text
+            user, password = fields[f'{{{WEB}}}UserID'], fields[f'{{{WEB}}}Password']
+        except (ValueError, KeyError, ET.ParseError):
+            return self.respond(400)
+        credentials = self.server.credentials
+        valid_user = hmac.compare_digest(user.encode(), credentials['user'])
+        valid_password = hmac.compare_digest(password.encode(), credentials['password'])
+        if not (valid_user and valid_password):
+            return self.respond(403)
+        if len(self.server.sessions) >= MAX_SESSIONS:
+            return self.respond(503)
+        token = secrets.token_urlsafe(32)
+        self.server.sessions.add(token)
+        response = ET.Element(f'{{{WEB}}}LogonResponse')
+        ET.SubElement(response, f'{{{WEB}}}X-API-Session').text = token
+        return self.respond(200, document(response), f'{MEDIA}; type=LogonResponse')
