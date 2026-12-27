@@ -99,8 +99,8 @@ class CLITests(unittest.TestCase):
                               'DELETE logon 204'])
             result = run('console', 'info', '--json')
             self.assertEqual(result.returncode, 0)
-            console = json.loads(result.stdout)['Resource']
-            self.assertEqual(console['ManagedSystems']['link']['href'], parent)
+            console = json.loads(result.stdout)
+            self.assertEqual(console['Resource']['ManagedSystems']['link']['href'], parent)
             scoped = run('lpars', 'list', '--system', system['UUID'], '--json')
             self.assertEqual(scoped.returncode, 0)
             listing = json.loads(scoped.stdout)
@@ -149,4 +149,4 @@ class CLITests(unittest.TestCase):
                                ('PartitionType', 'Virtual IO Server'),
                                ('PartitionState', 'running')):
                 self.assertEqual(entry['Resource'][key], value)
-            self.assertEqual(len({system['UUID'], lpar['UUID'], entry['UUID']}), 3)
+            self.assertEqual(len({console['UUID'], system['UUID'], lpar['UUID'], entry['UUID']}), 4)

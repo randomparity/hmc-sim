@@ -35,6 +35,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(lpar['AssociatedManagedSystem'], parent)
         _, body = self.read(fixture, BASE + 'ManagementConsole', token)
         console = ET.fromstring(body)
+        console_id = console.findtext('a:entry/a:id', namespaces=NS).removeprefix('urn:uuid:')
         self.assertEqual(console.find('.//u:ManagedSystems/u:link', NS).attrib['href'], parent)
         self.assertEqual(system['SystemName'], 'sys-R1')
         self.assertEqual(system['State'], 'operating')
@@ -71,7 +72,7 @@ class InventoryTests(unittest.TestCase):
         entries = vios_root.findall('a:entry', NS)
         self.assertEqual(len(entries), 1)
         vios_id = entries[0].findtext('a:id', namespaces=NS).removeprefix('urn:uuid:')
-        self.assertEqual(len({system['UUID'], lpar['UUID'], vios_id}), 3)
+        self.assertEqual(len({console_id, system['UUID'], lpar['UUID'], vios_id}), 4)
         for key, value in (('PartitionName', 'vios-V1'), ('PartitionState', 'running'),
                            ('PartitionID', '2'), ('PartitionType', 'Virtual IO Server')):
             self.assertEqual(vios_root.findtext('.//u:' + key, namespaces=NS), value)
