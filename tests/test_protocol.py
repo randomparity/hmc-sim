@@ -59,7 +59,8 @@ class ProtocolTests(unittest.TestCase):
             for body in bad:
                 with self.subTest(case=bad.index(body)):
                     self.assertEqual(fixture.request('PUT', LOGON, body, headers=headers)[0], 400)
-            self.assertEqual(fixture.request('PUT', LOGON, b'x' * 16385, headers=headers)[0], 413)
+            oversized = headers | {'Content-Length': '16385'}
+            self.assertEqual(fixture.request('PUT', LOGON, b'', headers=oversized)[0], 413)
             for extra in ({'Content-Length': '-1'}, {'Content-Length': 'bad'},
                           {'Transfer-Encoding': 'chunked'}):
                 status = fixture.request('PUT', LOGON, b'', headers=headers | extra)[0]

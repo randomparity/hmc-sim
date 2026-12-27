@@ -9,11 +9,80 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from support import Fixture, running
+from hmc_sim.inventory import LPAR_ID, SYSTEM_ID
 
 PIN = '65db2d3f782fe48074b32210c5839ea3fee66981'
 
 
 class CLITests(unittest.TestCase):
+    def test_pinned_power_cycle(self):
+        with running() as fixture, self.pinned_client(fixture) as (_, env, run):
+            self.assertNotIn('HMC_AUTHORIZE_POWER_OPERATIONS', env)
+
+            def parsed(result):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout[result.stdout.index('{'):])
+
+            def state_views(expected):
+                state = run('lpars', 'state', LPAR_ID)
+                self.assertEqual(state.returncode, 0, state.stderr)
+                self.assertEqual(state.stdout.strip(), expected)
+                shown = parsed(run('lpars', 'show', LPAR_ID, '--json'))
+                self.assertEqual(shown['Resource']['PartitionState'], expected)
+                self.assertEqual(shown['UUID'], LPAR_ID)
+                for arguments in (('lpars', 'list', '--system', SYSTEM_ID, '--json'),
+                                  ('lpars', 'list', '--json')):
+                    listing = parsed(run(*arguments))
+                    self.assertEqual(listing['unreadable_systems'], [])
+                    self.assertEqual(len(listing['entries']), 1)
+                    entry = listing['entries'][0]
+                    self.assertEqual(entry['UUID'], LPAR_ID)
+                    self.assertEqual(entry['Resource']['PartitionState'], expected)
+
+            state_views('not activated')
+            jobs = []
+            for operation, state in (('power-on', 'running'), ('power-off', 'not activated')):
+                before = len(fixture.log.read_text().splitlines())
+                result = parsed(run('lpars', operation, LPAR_ID, '--wait', '--yes',
+                                    '--interval', '1', '--timeout', '10'))
+                job = result['job'] if operation == 'power-on' else result
+                self.assertEqual(job['Resource']['Status'], 'COMPLETED_OK')
+                parameters = {item['ParameterName']: item['ParameterValue']
+                              for item in job['Resource']['Results']['JobParameter']}
+                self.assertEqual(parameters['returnCode'], '0')
+                self.assertTrue(parameters['result'])
+                job_id = job['Resource']['JobID']
+                self.assertNotEqual(job_id, job['UUID'])
+                self.assertEqual(job['link'], '/rest/api/uom/jobs/' + job_id)
+                jobs.append(job_id)
+                trace = fixture.log.read_text().splitlines()[before:]
+                route = 'power-on' if operation == 'power-on' else 'power-off'
+                self.assertEqual(trace.count('PUT ' + route + ' 200'), 1)
+                self.assertGreaterEqual(trace.count('GET job 200'), 1, 'wait must poll the job')
+                self.assertEqual(trace[0], 'PUT logon 200')
+                self.assertEqual(trace[-1], 'DELETE logon 204')
+                if operation == 'power-on':
+                    self.assertFalse(result['already_activated'])
+                    self.assertEqual(trace[1], 'GET lpar-state 200')
+                    self.assertEqual(trace[-2], 'GET lpar-state 200')
+                state_views(state)
+                before = len(fixture.log.read_text().splitlines())
+                shown = parsed(run('jobs', 'show', job_id))
+                self.assertTrue(shown['found'])
+                self.assertEqual(shown['job_id'], job_id)
+                self.assertEqual(shown['status'], 'COMPLETED_OK')
+                self.assertEqual(shown['job']['UUID'], job['UUID'])
+                self.assertEqual(fixture.log.read_text().splitlines()[before:],
+                                 ['PUT logon 200', 'GET job 200', 'DELETE logon 204'])
+                if operation == 'power-on':
+                    before = len(fixture.log.read_text().splitlines())
+                    repeated = parsed(run('lpars', 'power-on', LPAR_ID, '--wait', '--yes'))
+                    self.assertTrue(repeated['already_activated'])
+                    self.assertIsNone(repeated['job'])
+                    self.assertEqual(fixture.log.read_text().splitlines()[before:],
+                                     ['PUT logon 200', 'GET lpar-state 200', 'DELETE logon 204'])
+            self.assertEqual(len(set(jobs)), 2)
+
     @contextmanager
     def pinned_client(self, fixture):
         try:

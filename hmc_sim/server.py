@@ -1,6 +1,7 @@
 """Bounded loopback-only HTTPS session and console fixture."""
 
 import hmac
+import re
 import secrets
 import socket
 import sys
@@ -10,7 +11,8 @@ from http.server import BaseHTTPRequestHandler
 from socketserver import TCPServer
 from xml.etree import ElementTree as ET
 
-from .inventory import Inventory, SYSTEM_ID, render
+from .inventory import Inventory, SYSTEM_ID, LPAR_ID, render
+from .jobs import Jobs, JOB_BASE, parse_request, render_job
 
 WEB = 'http://www.ibm.com/xmlns/systems/power/firmware/web/mc/2012_10/'
 UOM = 'http://www.ibm.com/xmlns/systems/power/firmware/uom/mc/2012_10/'
@@ -23,6 +25,8 @@ CONSOLE_ID = '44444444-4444-4444-8444-444444444444'
 MAX_BODY = 16384
 MAX_SESSIONS = 128
 REQUEST_SECONDS = 3
+POWER = {f'/rest/api/uom/LogicalPartition/{LPAR_ID}/do/{operation}': operation
+         for operation in ('PowerOn', 'PowerOff')}
 
 
 def document(root):
@@ -56,21 +60,90 @@ def media_matches(value, expected, kind=None):
             and (kind is None or message.get_param('type') == kind))
 
 
+_HTTP_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HTTP_QUALITY = re.compile(r'(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)')
+
+
+def _accept_fields(value):
+    ranges, fields = [], []
+    start = 0
+    quoted = escaped = False
+    for index, character in enumerate(value):
+        if escaped:
+            escaped = False
+        elif quoted and character == '\\':
+            escaped = True
+        elif character == '"':
+            quoted = not quoted
+        elif not quoted and character in ',;':
+            fields.append(value[start:index].strip(' \t'))
+            start = index + 1
+            if character == ',':
+                ranges.append(fields)
+                fields = []
+    if quoted or escaped:
+        return []
+    fields.append(value[start:].strip(' \t'))
+    ranges.append(fields)
+    return ranges
+
+
+def _accept_parameter(field):
+    name, separator, value = field.partition('=')
+    name, value = name.strip(' \t').lower(), value.strip(' \t')
+    if not separator or not _HTTP_TOKEN.fullmatch(name):
+        return None
+    if _HTTP_TOKEN.fullmatch(value):
+        return name, value
+    if len(value) < 2 or value[0] != '"' or value[-1] != '"':
+        return None
+    decoded = []
+    index, end = 1, len(value) - 1
+    while index < end:
+        character = value[index]
+        if character == '\\':
+            index += 1
+            if index >= end:
+                return None
+            character = value[index]
+        elif character == '"':
+            return None
+        if character != '\t' and not (32 <= ord(character) <= 126 or 128 <= ord(character) <= 255):
+            return None
+        decoded.append(character)
+        index += 1
+    return name, ''.join(decoded)
+
+
 def accepts(value, expected, kind=None):
     matches = []
-    for part in value.split(','):
-        message = Message()
-        message['Content-Type'] = part.strip()
-        try:
-            quality = float(message.get_param('q', '1'))
-        except ValueError:
+    wildcard = expected.split('/', 1)[0] + '/*'
+    available = {} if kind is None else {'type': kind}
+    for fields in _accept_fields(value):
+        if fields == ['']:
             continue
-        media = message.get_content_type()
-        typed = message.get_param('type')
-        if (0 <= quality <= 1 and media in (expected, 'application/*', '*/*')
-                and (typed is None or typed == kind)):
-            specificity = (2 if media == expected else int(media == 'application/*'))
-            matches.append((specificity, int(typed is not None), quality))
+        major, separator, subtype = fields[0].lower().partition('/')
+        if (not separator or not _HTTP_TOKEN.fullmatch(major)
+                or not _HTTP_TOKEN.fullmatch(subtype) or (major == '*' and subtype != '*')):
+            return False
+        parameters = {}
+        for field in fields[1:]:
+            if not field:
+                continue
+            parameter = _accept_parameter(field)
+            if parameter is None or parameter[0] in parameters:
+                return False
+            parameters[parameter[0]] = parameter[1]
+        weight = parameters.pop('q', '1')
+        if not _HTTP_QUALITY.fullmatch(weight):
+            return False
+        whole, _, fraction = weight.partition('.')
+        quality = int(whole) * 1000 + int((fraction + '000')[:3])
+        media = major + '/' + subtype
+        if (media in (expected, wildcard, '*/*')
+                and all(available.get(name) == item for name, item in parameters.items())):
+            specificity = 2 if media == expected else int(media == wildcard)
+            matches.append((specificity, len(parameters), quality))
     return max(matches, default=(0, 0, 0))[2] > 0
 
 
@@ -82,10 +155,14 @@ class Server(TCPServer):
         self.credentials = credentials
         self.sessions = set()
         self.inventory = Inventory()
+        self.jobs = Jobs(self.inventory)
         self.feed = console_feed()
         if ':' in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, Handler)
+
+    def service_actions(self):
+        self.jobs.advance()
 
     def get_request(self):
         connection, address = super().get_request()
@@ -125,12 +202,15 @@ class Handler(BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         self.respond(code)
 
-    def respond(self, code, body=None, media=MEDIA):
+    def respond(self, code, body=None, media=MEDIA, missing_job=False):
         if body is None:
             media = f'{MEDIA}; type=HttpErrorResponse'
             root = ET.Element(f'{{{WEB}}}HttpErrorResponse')
             ET.SubElement(root, f'{{{WEB}}}HTTPStatus').text = str(code)
-            ET.SubElement(root, f'{{{WEB}}}Message').text = 'Request rejected'
+            ET.SubElement(root, f'{{{WEB}}}Message').text = (
+                'No such Job' if missing_job else 'Request rejected')
+            if missing_job:
+                ET.SubElement(root, f'{{{WEB}}}ErrorCode').text = 'REST0005'
             body = document(root)
         self.send_response(code)
         self.send_header('Content-Type', media)
@@ -166,16 +246,59 @@ class Handler(BaseHTTPRequestHandler):
         if not logon and (len(tokens) != 1 or tokens[0] not in self.server.sessions):
             return self.respond(403)
         route = None
+        operation = POWER.get(self.path)
+        job_id = self.path.removeprefix(JOB_BASE) if self.path.startswith(JOB_BASE) else None
         if self.path not in (LOGON, CONSOLE):
+            self.server.jobs.advance()
             route = self.server.inventory.routes.get(self.path)
-            if route is None:
+            if route is None and operation is None and not (job_id and '/' not in job_id):
                 code = 400 if self.path == '/rest/api/uom/ManagedSystem/quick/all' else 404
                 return self.respond(code)
         if route:
             self.route_name = route[0]
+        elif operation:
+            self.route_name = 'power-on' if operation == 'PowerOn' else 'power-off'
+        elif job_id:
+            self.route_name = 'job'
         expected = ('PUT', 'DELETE') if self.path == LOGON else ('GET',)
+        if operation:
+            expected = ('PUT',)
+        elif job_id:
+            expected = ('GET', 'DELETE')
         if self.command not in expected:
             return self.respond(405)
+        size = self.body_size(logon or operation is not None)
+        if size is None:
+            return
+        media = UOM_MEDIA if self.path == CONSOLE else MEDIA
+        kind = 'ManagementConsole' if self.path == CONSOLE else ('LogonResponse' if logon else None)
+        if route:
+            media = 'application/json' if route[3] in ('bulk', 'state') else UOM_MEDIA
+            kind = None if media == 'application/json' else route[1]
+        elif operation:
+            media = 'application/atom+xml'
+        elif job_id and self.command == 'DELETE':
+            media = 'text/plain'
+        accept = ','.join(self.headers.get_all('Accept', ['*/*']))
+        if not accepts(accept, media, kind):
+            return self.respond(406)
+        if logon:
+            if not media_matches(self.headers.get('Content-Type', ''), MEDIA, 'LogonRequest'):
+                return self.respond(415)
+            return self.logon(size)
+        if operation:
+            return self.power(operation, size)
+        if job_id:
+            return self.job(job_id, accept)
+        if self.command == 'DELETE':
+            self.server.sessions.remove(tokens[0])
+            return self.respond(204, b'', 'text/plain')
+        if route:
+            content_type = media if kind is None else f'{media}; type={kind}'
+            return self.respond(200, render(route), content_type)
+        return self.respond(200, self.server.feed, f'{media}; type=ManagementConsole')
+
+    def body_size(self, allowed):
         if self.headers.get('Transfer-Encoding') is not None:
             return self.respond(400)
         lengths = self.headers.get_all('Content-Length', [])
@@ -188,27 +311,36 @@ class Handler(BaseHTTPRequestHandler):
         if len(text) > len(str(MAX_BODY)) or int(text) > MAX_BODY:
             return self.respond(413)
         size = int(text)
-        if not logon and size:
+        if not allowed and size:
             return self.respond(400)
-        media = UOM_MEDIA if self.path == CONSOLE else MEDIA
-        kind = 'ManagementConsole' if self.path == CONSOLE else ('LogonResponse' if logon else None)
-        if route:
-            media = 'application/json' if route[3] in ('bulk', 'state') else UOM_MEDIA
-            kind = None if media == 'application/json' else route[1]
-        accept = ','.join(self.headers.get_all('Accept', ['*/*']))
-        if not accepts(accept, media, kind):
-            return self.respond(406)
-        if logon:
-            if not media_matches(self.headers.get('Content-Type', ''), MEDIA, 'LogonRequest'):
-                return self.respond(415)
-            return self.logon(size)
+        return size
+
+    def power(self, operation, size):
+        if not media_matches(self.headers.get('Content-Type', ''), MEDIA, 'JobRequest'):
+            return self.respond(415)
+        body = self.rfile.read(size)
+        try:
+            if len(body) != size:
+                raise ValueError('incomplete body')
+            parse_request(body, operation)
+        except ValueError:
+            return self.respond(400)
+        job = self.server.jobs.submit(operation)
+        if job is None:
+            return self.respond(409)
+        return self.respond(200, render_job(job, submission=True), 'application/atom+xml')
+
+    def job(self, job_id, accept):
+        jobs = self.server.jobs.jobs
+        job = jobs.get(job_id)
+        if job is None:
+            if any(job_id in (item.submission_uuid, item.read_uuid) for item in jobs.values()):
+                return self.respond(406 if accepts(accept, MEDIA) and accept != '*/*' else 400)
+            return self.respond(404, missing_job=True)
         if self.command == 'DELETE':
-            self.server.sessions.remove(tokens[0])
-            return self.respond(204, b'', 'text/plain')
-        if route:
-            content_type = media if kind is None else f'{media}; type={kind}'
-            return self.respond(200, render(route), content_type)
-        return self.respond(200, self.server.feed, f'{media}; type=ManagementConsole')
+            code = self.server.jobs.delete(job_id)
+            return self.respond(204, b'', 'text/plain') if code == 204 else self.respond(code)
+        return self.respond(200, render_job(job), MEDIA)
 
     def logon(self, size):
         body = self.rfile.read(size)
