@@ -2,8 +2,7 @@
 
 A disposable offline HTTPS fixture for testing an unmodified external hmcpctl CLI.
 The implemented boundary is verified TLS, independent sessions, console discovery, coherent
-synthetic inventory and successful asynchronous power jobs. Failed activation scenarios remain
-tracked in issue #6.
+synthetic inventory, asynchronous power jobs and two failed activation outcomes.
 The [protocol contract](docs/protocol-contract.md) distinguishes simulator assumptions from
 IBM documentation and historical observations; simulator passes do not qualify hardware.
 
@@ -35,6 +34,24 @@ reported in readiness. Hosts must be loopback IP literals; names and non-loopbac
 are refused. Credential files contain exactly nonempty `user` and `password` strings.
 Keep credentials, private keys and certificates in disposable private directories.
 
+Choose one built-in outcome with `--scenario` on that same startup command. The default is
+`success`; the choice stays fixed for the process lifetime and only changes PowerOn completion:
+
+| Scenario | Terminal job status | returnCode | Diagnostic | Partition state |
+| --- | --- | --- | --- | --- |
+| `success` | COMPLETED_OK | 0 | successful result | running |
+| `job-error` | COMPLETED_WITH_ERROR | 0 | synthetic ErrorData | error |
+| `activation-error` | COMPLETED_OK | 0 | successful job result, no ErrorData | error |
+
+For `job-error`, the pinned waited CLI exits 0 while returning a failed job. Inspect its
+Status and ErrorData, then use `jobs show` with the returned JobID and a separate `lpars state`
+command. For `activation-error`, waited PowerOn exits 1: its diagnostic names the JobID,
+COMPLETED_OK and state `error` from the first post-job read. A later state read alone cannot
+prove that first response was correct. `jobs show` still retrieves that completed job after
+the submitting CLI logs off. Both failures leave the shared partition state at `error`;
+ordinary PowerOff remains successful and restores `not activated`. Unknown scenarios exit 2
+before readiness. Start a new process to choose another outcome or reset the inventory.
+
 The process serves typed XML PUT/DELETE `/rest/api/web/Logon` and typed UOM
 GET `/rest/api/uom/ManagementConsole` with an Atom body. Missing, invalid or logged-off
 session tokens receive 403. DELETE returns empty 204 and invalidates only its supplied token.
@@ -62,9 +79,9 @@ are supported: PowerOn `force=false`, `novsi=true`, `bootmode=norm`; PowerOff
 group, malformed or unsupported parameters and wrong media are rejected before job allocation.
 
 Each accepted request returns HTTP 200 with NOT_STARTED, a stable JobID and a separate Atom
-UUID. The synthetic schedule reaches RUNNING at 0.2 seconds and COMPLETED_OK at 1.5 seconds,
-independent of polling. Completion publishes `running` for PowerOn or `not activated` for
-PowerOff into the shared inventory before terminal status can be read. The sequential event
+UUID. The synthetic schedule reaches RUNNING at 0.2 seconds and its terminal status at 1.5 seconds,
+independent of polling. Completion publishes the selected PowerOn state or `not activated`
+for PowerOff into the shared inventory before terminal status can be read. The sequential event
 loop advances idle jobs; a bounded slow connection can delay servicing, and the next read
 reconciles elapsed deadlines. These timings are simulator assumptions, not hardware latency.
 
@@ -102,6 +119,10 @@ HMC_SIM_CLIENT_PYTHON=/path/to/hmcpctl/.venv/bin/python \
   python3 -m unittest discover -s tests -v
 ```
 
+Run that complete command twice to reproduce the repeatability proof, leaving the same two
+consumer path variables set for each run. Each run creates fresh disposable processes and
+client settings for the successful cycle and each failure; no hardware is contacted.
+
 The test archives that exact revision without changing the consumer checkout, verifies the
 loaded module path, then invokes its Python with `-m hmcpctl console info --json` twice.
 The consumer runs in temporary cwd/HOME/XDG settings and audit destinations with a clean
@@ -122,3 +143,14 @@ terminal-publication fault must break the four-view state assertion. Existing tr
 cover wrong trust, malformed/oversized input, token replay, independent sessions, limits,
 readiness/startup failures and restart. Waits and cleanup are bounded on success and failure.
 The full suite fails with setup guidance when the two consumer paths are absent.
+
+The failure proof checks the first diagnostic against exactly state `error`, retains the same
+JobID through independent `jobs show`, and compares failed quick/direct/scoped/bulk state.
+Restart checks reject an old live session and retained job, restore the seven seed inventory
+routes and run the successful cycle again. Collected failure diagnostics and sanitized server
+observations are checked for synthetic credentials and observed session tokens. A temporary
+first-read `not activated` fault must fail the exact diagnostic assertion even though the CLI
+also rejects that stale state; the fault is removed before the two complete offline runs.
+These synthetic outcomes and timings do not establish live firmware behavior. The authorized
+lab comparison in the protocol contract still owns transport/schema differences, hardware
+latency, first readback and actual activation diagnostics.

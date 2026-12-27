@@ -91,11 +91,11 @@ class Fixture:
 
 
 @contextlib.contextmanager
-def running():
+def running(*extra):
     with tempfile.TemporaryDirectory(prefix='hmc-sim-test-') as directory:
         fixture = Fixture(directory)
         with (fixture.root / 'server.log').open('w+') as log:
-            process = subprocess.Popen(fixture.command(), cwd=fixture.root,
+            process = subprocess.Popen(fixture.command(*extra), cwd=fixture.root,
                                        env=fixture.environment(), stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=log)
             try:
