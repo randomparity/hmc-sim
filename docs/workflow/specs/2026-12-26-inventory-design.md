@@ -3,7 +3,7 @@
 ## Problem and scope
 
 Issue #4 requires the unmodified pinned hmcpctl CLI to discover and read a coherent
-synthetic topology. The approved charter is issue #4's WORK:SCOPE q4-b4bee9bb. It covers
+synthetic topology. The approved charter is issue #4's WORK:SCOPE q4-8a6dd031. It covers
 README.md, docs/, hmc_sim/ and tests/, with optional ADR 0003 reserved. Exclusions remain
 contract #2, session foundation #3, power #5 and failure scenarios #6; consumer changes
 belong to consumer maintainers, live qualification to the lab operator and other features
