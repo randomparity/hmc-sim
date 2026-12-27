@@ -33,7 +33,7 @@ schemaVersion V1_0, exact requested operation/group and default parameters. Powe
 force=false, novsi=true, bootmode=norm. PowerOff requires immediate=false, restart=false,
 operation=shutdown. Accept the pinned Metadata/Atom annotations and ProgressType=DISCRETE;
 reject malformed/nested/duplicate/missing/unknown semantic fields and unsupported values.
-Reuse the existing 16,384-byte bound and XML declaration rejection before parsing. Unsupported
+Reuse the existing 16,384-byte bound and DTD/entity markup rejection before parsing; allow the XML prolog. Unsupported
 paths return 404, known methods 405, media 415/406 and bad bodies 400, without allocation.
 
 Retain each job until terminal DELETE204 or restart. Distinct opaque JobIDs and submission/read
@@ -72,7 +72,7 @@ assumptions. No failure outcome or scenario-selection setting is introduced (#6 
 
 The existing authenticated HTTP boundary gains two operation routes and job GET/DELETE.
 Reuse session checks, bounded framing and static error envelopes; parse only bounded UTF-8
-JobRequest text without declarations. Validate the closed ordinary grammar before Jobs.submit.
+JobRequest text without DTD/entity markup; allow the XML prolog. Validate the closed ordinary grammar before Jobs.submit.
 Only synthetic identifiers/state/results leave this boundary. Local operator provisioning and
 TLS remain governed by ADR0001/0002. Separate step6 security review is waived by the operator;
 no security scan or verdict is claimed. This design records functional validation requirements.
