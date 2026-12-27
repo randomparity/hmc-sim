@@ -184,6 +184,48 @@ class JobClockTests(unittest.TestCase):
             self.assertEqual(exchange('GET', path, accept=MEDIA)[0], 404)
             self.assert_state(expected)
 
+    def test_failure_outcomes_publish_once_and_allow_cleanup(self):
+        from hmc_sim.jobs import ERROR_DATA, Jobs, render_job
+        for scenario, status in (('job-error', 'COMPLETED_WITH_ERROR'),
+                                 ('activation-error', 'COMPLETED_OK')):
+            with self.subTest(scenario=scenario):
+                self.now = 100.0
+                self.inventory = Inventory()
+                jobs = Jobs(self.inventory, clock=lambda: self.now, scenario=scenario)
+                on = jobs.submit('PowerOn')
+                self.assertEqual(on.status, 'NOT_STARTED')
+                self.now = 100.2
+                jobs.advance()
+                self.assertEqual(on.status, 'RUNNING')
+                self.assert_state('not activated')
+                self.assertIsNone(jobs.submit('PowerOff'))
+                self.assertEqual(jobs.delete(on.id), 409)
+                self.now = 101.5
+                jobs.advance()
+                self.assertEqual(on.status, status)
+                self.assert_state('error')
+                root = ET.fromstring(render_job(on))
+                values = {p.findtext('w:ParameterName', namespaces=NS):
+                          p.findtext('w:ParameterValue', namespaces=NS)
+                          for p in root.findall('.//w:Results/w:JobParameter', NS)}
+                self.assertEqual(values['returnCode'], '0')
+                if scenario == 'job-error':
+                    self.assertEqual(values['ErrorData'], ERROR_DATA)
+                else:
+                    self.assertNotIn('ErrorData', values)
+                off = jobs.submit('PowerOff')
+                self.assertIsNotNone(off)
+                self.now = 103.0
+                jobs.advance()
+                self.assertEqual(off.status, 'COMPLETED_OK')
+                self.assert_state('not activated')
+                self.now = 110.0
+                jobs.advance()
+                self.assert_state('not activated')
+                self.assertEqual(on.status, status)
+                self.assertEqual(jobs.delete(on.id), 204)
+                self.assertEqual(jobs.delete(on.id), 404)
+
 
 class JobProtocolTests(unittest.TestCase):
     def submit(self, fixture, token, operation='PowerOn', body=None, headers=None, path=None):

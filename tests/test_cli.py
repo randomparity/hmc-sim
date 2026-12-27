@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from support import Fixture, running
-from hmc_sim.inventory import LPAR_ID, SYSTEM_ID
+from hmc_sim.inventory import Inventory, LPAR_ID, SYSTEM_ID, render
 
 PIN = '65db2d3f782fe48074b32210c5839ea3fee66981'
 
@@ -219,3 +220,104 @@ class CLITests(unittest.TestCase):
                                ('PartitionState', 'running')):
                 self.assertEqual(entry['Resource'][key], value)
             self.assertEqual(len({console['UUID'], system['UUID'], lpar['UUID'], entry['UUID']}), 4)
+
+    def test_unknown_scenario_rejected(self):
+        with tempfile.TemporaryDirectory(prefix='hmc-sim-choice-') as directory:
+            fixture = Fixture(directory)
+            result = subprocess.run(fixture.command('--scenario', 'unknown'),
+                                    cwd=fixture.root, env=fixture.environment(),
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('invalid choice', result.stderr)
+            self.assertNotIn('ready', result.stdout)
+
+    def test_pinned_failure_scenarios_and_restart(self):
+        from hmc_sim.jobs import ERROR_DATA
+        for scenario, expected in (('job-error', 'COMPLETED_WITH_ERROR'),
+                                   ('activation-error', 'COMPLETED_OK')):
+            with self.subTest(scenario=scenario):
+                outputs = []
+                with running('--scenario', scenario) as fixture:
+                    old_token = fixture.token()
+                    with self.pinned_client(fixture) as (_, env, run):
+                        self.assertNotIn('HMC_AUTHORIZE_POWER_OPERATIONS', env)
+                        result = run('lpars', 'power-on', LPAR_ID, '--wait', '--yes',
+                                     '--interval', '1', '--timeout', '10')
+                        outputs.append(result.stdout + result.stderr)
+                        trace = fixture.log.read_text().splitlines()[1:]
+                        self.assertEqual(trace.count('PUT power-on 200'), 1)
+                        self.assertGreaterEqual(trace.count('GET job 200'), 1)
+                        self.assertEqual(trace[-1], 'DELETE logon 204')
+                        if scenario == 'job-error':
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            job = json.loads(result.stdout[result.stdout.index('{'):])['job']
+                            job_id = job['Resource']['JobID']
+                            self.assertEqual(job['Resource']['Status'], expected)
+                            self.assertNotEqual(job_id, job['UUID'])
+                            self.assertIn(ERROR_DATA, result.stdout)
+                            self.assertEqual(trace.count('GET lpar-state 200'), 1)
+                        else:
+                            self.assertEqual(result.returncode, 1, result.stderr)
+                            diagnostic = ' '.join(result.stderr.split())
+                            match = re.search(r'PowerOn job (job-[0-9a-f-]+) ended COMPLETED_OK',
+                                              diagnostic)
+                            self.assertIsNotNone(match, 'missing terminal job identity')
+                            job_id = match.group(1)
+                            self.assertIn("state 'error'", diagnostic)
+                            self.assertIn('activation failed', diagnostic)
+                            self.assertEqual(trace.count('GET lpar-state 200'), 2)
+                            self.assertEqual(trace[-2], 'GET lpar-state 200')
+                        shown = run('jobs', 'show', job_id)
+                        outputs.append(shown.stdout + shown.stderr)
+                        self.assertEqual(shown.returncode, 0, shown.stderr)
+                        outcome = json.loads(shown.stdout)
+                        self.assertTrue(outcome['found'])
+                        self.assertEqual(outcome['job_id'], job_id)
+                        self.assertEqual(outcome['status'], expected)
+                        values = {p['ParameterName']: p['ParameterValue']
+                                  for p in outcome['job']['Resource']['Results']['JobParameter']}
+                        self.assertEqual(values['returnCode'], '0')
+                        if scenario == 'job-error':
+                            self.assertEqual(values['ErrorData'], ERROR_DATA)
+                            self.assertEqual(outcome['error'], ERROR_DATA)
+                        else:
+                            self.assertNotIn('ErrorData', values)
+                        state = run('lpars', 'state', LPAR_ID)
+                        outputs.append(state.stdout + state.stderr)
+                        self.assertEqual(state.returncode, 0, state.stderr)
+                        self.assertEqual(state.stdout.strip(), 'error')
+                    for path, route in Inventory().routes.items():
+                        status, _, body = fixture.request('GET', path, token=old_token)
+                        self.assertEqual(status, 200)
+                        if route[1] == 'LogicalPartition':
+                            expected_route = list(route)
+                            expected_route[2] = dict(route[2], PartitionState='error')
+                            route = expected_route
+                        self.assertEqual(body, render(route))
+                    logs = fixture.log.read_text()
+                    for line in logs.splitlines():
+                        self.assertRegex(line, r'^(PUT|GET|DELETE) [a-z-]+ (200|204)$')
+                    for secret in (*fixture.credentials.values(), old_token, 'X-API-Session'):
+                        self.assertFalse(secret in logs + ''.join(outputs),
+                                         'sensitive diagnostic detected')
+                with running() as restarted, self.pinned_client(restarted) as (_, _, run):
+                    self.assertEqual(restarted.request('GET', '/rest/api/uom/jobs/' + job_id,
+                                                       token=old_token)[0], 403)
+                    token = restarted.token()
+                    self.assertTrue(token != old_token, 'restart reused session token')
+                    for path, route in Inventory().routes.items():
+                        status, _, body = restarted.request('GET', path, token=token)
+                        self.assertEqual(status, 200)
+                        self.assertEqual(body, render(route))
+                    missing = run('jobs', 'show', job_id)
+                    self.assertEqual(missing.returncode, 1)
+                    self.assertIn('not found', missing.stderr)
+                    self.assertIn('GET job 404', restarted.log.read_text())
+                    for operation, state in (('power-on', 'running'),
+                                             ('power-off', 'not activated')):
+                        result = run('lpars', operation, LPAR_ID, '--wait', '--yes',
+                                     '--interval', '1', '--timeout', '10')
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        observed = run('lpars', 'state', LPAR_ID)
+                        self.assertEqual(observed.returncode, 0, observed.stderr)
+                        self.assertEqual(observed.stdout.strip(), state)

@@ -150,12 +150,12 @@ def accepts(value, expected, kind=None):
 class Server(TCPServer):
     allow_reuse_address = False
 
-    def __init__(self, address, context, credentials):
+    def __init__(self, address, context, credentials, scenario='success'):
         self.context = context
         self.credentials = credentials
         self.sessions = set()
         self.inventory = Inventory()
-        self.jobs = Jobs(self.inventory)
+        self.jobs = Jobs(self.inventory, scenario=scenario)
         self.feed = console_feed()
         if ':' in address[0]:
             self.address_family = socket.AF_INET6

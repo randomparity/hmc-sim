@@ -1,4 +1,4 @@
-"""Ordinary successful power jobs with process-local monotonic deadlines."""
+"""Power job outcomes with process-local monotonic deadlines."""
 
 import time
 from dataclasses import dataclass, field
@@ -11,6 +11,9 @@ MEDIA = 'application/vnd.ibm.powervm.web+xml'
 JOB_BASE = '/rest/api/uom/jobs/'
 RUNNING_AFTER = 0.2
 COMPLETE_AFTER = 1.5
+SCENARIOS = ('success', 'job-error', 'activation-error')
+TERMINAL = ('COMPLETED_OK', 'COMPLETED_WITH_ERROR')
+ERROR_DATA = 'Synthetic activation failure: partition entered error state'
 DEFAULTS = {'PowerOn': {'force': 'false', 'novsi': 'true', 'bootmode': 'norm'},
             'PowerOff': {'immediate': 'false', 'restart': 'false', 'operation': 'shutdown'}}
 
@@ -95,20 +98,23 @@ class Job:
 
 
 class Jobs:
-    def __init__(self, inventory, clock=time.monotonic):
+    def __init__(self, inventory, clock=time.monotonic, scenario='success'):
         self.inventory, self.clock = inventory, clock
+        self.scenario = scenario
         self.jobs = {}
 
     def advance(self):
         now = self.clock()
         for job in self.jobs.values():
-            if job.status == 'COMPLETED_OK':
+            if job.status in TERMINAL:
                 continue
             elapsed = now - job.started
             if elapsed >= COMPLETE_AFTER:
                 state = 'running' if job.operation == 'PowerOn' else 'not activated'
-                self.inventory.lpar['PartitionState'] = state
-                job.status = 'COMPLETED_OK'
+                failed = job.operation == 'PowerOn' and self.scenario != 'success'
+                self.inventory.lpar['PartitionState'] = 'error' if failed else state
+                job.status = ('COMPLETED_WITH_ERROR' if failed and self.scenario == 'job-error'
+                              else 'COMPLETED_OK')
             elif elapsed >= RUNNING_AFTER:
                 job.status = 'RUNNING'
 
@@ -116,7 +122,7 @@ class Jobs:
         if operation not in DEFAULTS:
             raise ValueError('unsupported operation')
         self.advance()
-        if any(job.status != 'COMPLETED_OK' for job in self.jobs.values()):
+        if any(job.status not in TERMINAL for job in self.jobs.values()):
             return None
         job = Job(operation, self.clock())
         self.jobs[job.id] = job
@@ -127,7 +133,7 @@ class Jobs:
         job = self.jobs.get(job_id)
         if job is None:
             return 404
-        if job.status != 'COMPLETED_OK':
+        if job.status not in TERMINAL:
             return 409
         del self.jobs[job_id]
         return 204
@@ -143,9 +149,11 @@ def render_job(job, submission=False):
     resource = ET.SubElement(content, f'{{{WEB}}}JobResponse')
     ET.SubElement(resource, f'{{{WEB}}}JobID').text = job.id
     ET.SubElement(resource, f'{{{WEB}}}Status').text = job.status
-    if job.status == 'COMPLETED_OK':
+    if job.status in TERMINAL:
         results = ET.SubElement(resource, f'{{{WEB}}}Results')
-        for name, value in (('returnCode', '0'), ('result', job.operation + ' completed')):
+        diagnostic = (('ErrorData', ERROR_DATA) if job.status == 'COMPLETED_WITH_ERROR'
+                      else ('result', job.operation + ' completed'))
+        for name, value in (('returnCode', '0'), diagnostic):
             parameter = ET.SubElement(results, f'{{{WEB}}}JobParameter')
             ET.SubElement(parameter, f'{{{WEB}}}ParameterName').text = name
             ET.SubElement(parameter, f'{{{WEB}}}ParameterValue').text = value

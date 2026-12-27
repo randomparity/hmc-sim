@@ -7,6 +7,7 @@ import ssl
 import sys
 from pathlib import Path
 
+from .jobs import SCENARIOS
 from .server import Server
 
 
@@ -17,6 +18,7 @@ def main():
     parser.add_argument('--cert', required=True)
     parser.add_argument('--key', required=True)
     parser.add_argument('--credentials', required=True)
+    parser.add_argument('--scenario', choices=SCENARIOS, default='success')
     args = parser.parse_args()
     try:
         address = ipaddress.ip_address(args.host)
@@ -37,7 +39,7 @@ def main():
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(args.cert, args.key, password=lambda: '')
-        server = Server((str(address), args.port), context, credentials)
+        server = Server((str(address), args.port), context, credentials, scenario=args.scenario)
     except (OSError, ValueError, TypeError, RecursionError):
         parser.exit(2, 'startup: check readable certificate/key, credentials JSON and free port\n')
     with server:
