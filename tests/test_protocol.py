@@ -214,6 +214,18 @@ class ProtocolTests(unittest.TestCase):
         finally:
             os.close(write_fd)
 
+    def test_nested_credentials_fail_cleanly(self):
+        with tempfile.TemporaryDirectory(prefix='hmc-sim-nested-') as directory:
+            fixture = Fixture(directory)
+            fixture.credentials_path.write_text('[' * 1500 + '0' + ']' * 1500)
+            result = subprocess.run(fixture.command(), cwd=fixture.root,
+                                    env=fixture.environment(), capture_output=True,
+                                    text=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(result.stderr, 'startup: check readable certificate/key, '
+                             'credentials JSON and free port\n')
+
     def test_startup_rejects_bad_configuration_and_bind_failure(self):
         with tempfile.TemporaryDirectory(prefix='hmc-sim-startup-') as directory:
             fixture = Fixture(directory)

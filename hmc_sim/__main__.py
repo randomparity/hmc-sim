@@ -38,7 +38,7 @@ def main():
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(args.cert, args.key, password=lambda: '')
         server = Server((str(address), args.port), context, credentials)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         parser.exit(2, 'startup: check readable certificate/key, credentials JSON and free port\n')
     with server:
         print(json.dumps({'event': 'ready', 'port': server.server_address[1]}), flush=True)
