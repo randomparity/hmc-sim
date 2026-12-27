@@ -1,8 +1,9 @@
 # HMC Simulator
 
 A disposable offline HTTPS fixture for testing an unmodified external hmcpctl CLI.
-The implemented boundary is verified TLS, independent sessions, console discovery and coherent
-synthetic inventory. Power jobs and activation scenarios remain tracked in issues #5–#6.
+The implemented boundary is verified TLS, independent sessions, console discovery, coherent
+synthetic inventory and successful asynchronous power jobs. Failed activation scenarios remain
+tracked in issue #6.
 The [protocol contract](docs/protocol-contract.md) distinguishes simulator assumptions from
 IBM documentation and historical observations; simulator passes do not qualify hardware.
 
@@ -41,7 +42,7 @@ The console is `console-M1`, version 10 release 3, with a link to operating syst
 Its inventory contains inactive client `lpar-L1` (ID 1, AIX/Linux) and running VIOS `vios-V1`
 (ID 2, Virtual IO Server), with distinct stable synthetic UUIDs and the same system parent.
 One in-memory owner generates JSON and Atom/UOM XML on each inventory read. Restart discards
-sessions and restores the same inventory seed.
+sessions/jobs and restores the same inventory seed.
 
 Inventory supports authenticated GET on the case-sensitive paths below, relative to
 `/rest/api/uom/`; discover S and L from the bulk arrays:
@@ -53,6 +54,25 @@ Inventory supports authenticated GET on the case-sensitive paths below, relative
 
 Unknown UUIDs and wrong resource types return 404; unsupported methods on known paths return
 405. Lowercase system `quick/all` returns 400; lowercase LPAR `quick/all` returns 404.
+
+Ordinary PowerOn/PowerOff uses PUT `LogicalPartition/{L}/do/PowerOn` or `PowerOff`, with
+web+xml JobRequest media and Atom Accept. Only the default parameters in the protocol contract
+are supported: PowerOn `force=false`, `novsi=true`, `bootmode=norm`; PowerOff
+`immediate=false`, `restart=false`, `operation=shutdown`. Wrong target/operation, mismatched
+group, malformed or unsupported parameters and wrong media are rejected before job allocation.
+
+Each accepted request returns HTTP 200 with NOT_STARTED, a stable JobID and a separate Atom
+UUID. The synthetic schedule reaches RUNNING at 0.2 seconds and COMPLETED_OK at 1.5 seconds,
+independent of polling. Completion publishes `running` for PowerOn or `not activated` for
+PowerOff into the shared inventory before terminal status can be read. The sequential event
+loop advances idle jobs; a bounded slow connection can delay servicing, and the next read
+reconciles elapsed deadlines. These timings are simulator assumptions, not hardware latency.
+
+GET `jobs/{JobID}` returns web+xml with an Atom JobResponse, including after logoff. Its entry
+UUID differs from submission and stays stable across reads; SELF addresses JobID. Entry UUIDs
+are refused as job handles. Overlapping nonterminal power requests and deletion of active jobs
+return 409 (synthetic assumptions). Terminal DELETE returns empty 204; later GET/DELETE returns
+404 `REST0005` / `No such Job`. Terminal jobs remain in memory until deletion or restart.
 
 A connection has a three-second absolute budget, request bodies at most 16,384 bytes and
 at most 128 sessions; overflow logon receives 503. Handlers run sequentially and close each
@@ -66,6 +86,7 @@ Protocol-only verification requires no consumer installation:
 unset TMPDIR
 python3 -m unittest discover -s tests -p test_protocol.py -v
 python3 -m unittest discover -s tests -p test_inventory.py -v
+python3 -m unittest discover -s tests -p test_jobs.py -v
 python3 -m compileall -q hmc_sim tests
 git diff --check
 ```
@@ -91,7 +112,13 @@ parsed name/version and separate logon/logoff traces, then rejects a bad logon. 
 using discovered UUIDs and comparing names, counts, types, parent links and state. An exact
 fleet request trace proves bulk inventory use without scoped fallback. Protocol tests
 compare all seven inventory routes, console/system linkage, rejection behavior and restart;
-a controlled parent fault must break the coherence assertion. Existing transport tests
+a controlled parent fault must break the coherence assertion. The power proof runs ordinary
+`lpars power-on` and `lpars power-off` with `--wait --yes`, a one-second polling interval and
+a bounded timeout, leaving ownership settings at their default. It asserts distinct JobIDs,
+actual polls, matching quick/detail/scoped/fleet state, repeated activation skip and `jobs show`
+in a new session. Controlled-clock and HTTPS tests cover elapsed-time progress, overlap,
+no-poll completion, cross-session identity, terminal deletion and restart cleanup. A controlled
+terminal-publication fault must break the four-view state assertion. Existing transport tests
 cover wrong trust, malformed/oversized input, token replay, independent sessions, limits,
 readiness/startup failures and restart. Waits and cleanup are bounded on success and failure.
 The full suite fails with setup guidance when the two consumer paths are absent.
