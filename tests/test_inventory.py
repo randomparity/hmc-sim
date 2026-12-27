@@ -38,6 +38,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(console.find('.//u:ManagedSystems/u:link', NS).attrib['href'], parent)
         self.assertEqual(system['SystemName'], 'sys-R1')
         self.assertEqual(system['State'], 'operating')
+        self.assertTrue(system['StateDetail'])
         for path, kind, expected, feed in (
             (parent, 'ManagedSystem', system, False),
             (parent + '/LogicalPartition', 'LogicalPartition', lpar, True),
