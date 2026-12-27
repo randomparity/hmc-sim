@@ -170,6 +170,40 @@ class ProtocolTests(unittest.TestCase):
             handler.logon(len(body))
         self.assertFalse(bool(handler.server.sessions), 'failed response allocated a token')
 
+    def test_failed_diagnostic_write_keeps_returned_session(self):
+        from contextlib import redirect_stderr
+        from email.message import Message
+        from io import BytesIO
+        from types import SimpleNamespace
+        from hmc_sim.server import Handler, console_feed
+
+        class BrokenDiagnostics:
+            def write(self, data):
+                raise BrokenPipeError('controlled disconnected diagnostic stream')
+
+        body = (f'<LogonRequest xmlns="{WEB}"><UserID>fixture-user</UserID>'
+                '<Password>fixture-password</Password></LogonRequest>').encode()
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(sessions=set(), credentials={
+            'user': b'fixture-user', 'password': b'fixture-password'}, feed=console_feed())
+        handler.rfile, handler.wfile = BytesIO(body), BytesIO()
+        handler.request_version, handler.command = 'HTTP/1.1', 'PUT'
+        handler.requestline, handler.path = 'PUT logon', LOGON
+        with redirect_stderr(BrokenDiagnostics()):
+            handler.logon(len(body))
+            response = handler.wfile.getvalue()
+            self.assertTrue(response.startswith(b'HTTP/1.0 200'))
+            token = ET.fromstring(response.split(b'\r\n\r\n', 1)[1]).findtext(
+                f'{{{WEB}}}X-API-Session')
+            self.assertTrue(token in handler.server.sessions, 'returned session was lost')
+            handler.wfile = BytesIO()
+            handler.command, handler.path = 'GET', CONSOLE
+            handler.headers = Message()
+            handler.headers['X-API-Session'] = token
+            handler.route()
+            self.assertTrue(handler.wfile.getvalue().startswith(b'HTTP/1.0 200'))
+        self.assertTrue(handler.close_connection)
+
     def test_partial_readiness_is_bounded(self):
         read_fd, write_fd = os.pipe()
         try:

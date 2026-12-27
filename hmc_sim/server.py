@@ -140,8 +140,11 @@ class Handler(BaseHTTPRequestHandler):
         method = getattr(self, 'command', '')
         method = method if method in ('GET', 'PUT', 'DELETE', 'POST', 'HEAD') else 'OTHER'
         route = {LOGON: 'logon', CONSOLE: 'console'}.get(getattr(self, 'path', ''), 'unknown')
-        print(f'{method} {route} {code}', file=sys.stderr, flush=True)
         self.close_connection = True
+        try:
+            print(f'{method} {route} {code}', file=sys.stderr, flush=True)
+        except OSError:
+            pass  # Diagnostics cannot undo a response already sent to the client.
 
     def __getattr__(self, name):
         if name.startswith('do_'):
