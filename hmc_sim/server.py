@@ -10,6 +10,8 @@ from http.server import BaseHTTPRequestHandler
 from socketserver import TCPServer
 from xml.etree import ElementTree as ET
 
+from .inventory import Inventory, SYSTEM_ID, render
+
 WEB = 'http://www.ibm.com/xmlns/systems/power/firmware/web/mc/2012_10/'
 UOM = 'http://www.ibm.com/xmlns/systems/power/firmware/uom/mc/2012_10/'
 ATOM = 'http://www.w3.org/2005/Atom'
@@ -18,7 +20,6 @@ UOM_MEDIA = 'application/vnd.ibm.powervm.uom+xml'
 LOGON = '/rest/api/web/Logon'
 CONSOLE = '/rest/api/uom/ManagementConsole'
 CONSOLE_ID = '44444444-4444-4444-8444-444444444444'
-SYSTEM_ID = '33333333-3333-4333-8333-333333333333'
 MAX_BODY = 16384
 MAX_SESSIONS = 128
 REQUEST_SECONDS = 3
@@ -80,6 +81,7 @@ class Server(TCPServer):
         self.context = context
         self.credentials = credentials
         self.sessions = set()
+        self.inventory = Inventory()
         self.feed = console_feed()
         if ':' in address[0]:
             self.address_family = socket.AF_INET6
@@ -139,7 +141,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         method = getattr(self, 'command', '')
         method = method if method in ('GET', 'PUT', 'DELETE', 'POST', 'HEAD') else 'OTHER'
-        route = {LOGON: 'logon', CONSOLE: 'console'}.get(getattr(self, 'path', ''), 'unknown')
+        route = {LOGON: 'logon', CONSOLE: 'console'}.get(
+            getattr(self, 'path', ''), getattr(self, 'route_name', 'unknown'))
         self.close_connection = True
         try:
             print(f'{method} {route} {code}', file=sys.stderr, flush=True)
@@ -162,8 +165,14 @@ class Handler(BaseHTTPRequestHandler):
         tokens = self.headers.get_all('X-API-Session', [])
         if not logon and (len(tokens) != 1 or tokens[0] not in self.server.sessions):
             return self.respond(403)
+        route = None
         if self.path not in (LOGON, CONSOLE):
-            return self.respond(404)
+            route = self.server.inventory.routes.get(self.path)
+            if route is None:
+                code = 400 if self.path == '/rest/api/uom/ManagedSystem/quick/all' else 404
+                return self.respond(code)
+        if route:
+            self.route_name = route[0]
         expected = ('PUT', 'DELETE') if self.path == LOGON else ('GET',)
         if self.command not in expected:
             return self.respond(405)
@@ -183,6 +192,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(400)
         media = UOM_MEDIA if self.path == CONSOLE else MEDIA
         kind = 'ManagementConsole' if self.path == CONSOLE else ('LogonResponse' if logon else None)
+        if route:
+            media = 'application/json' if route[3] in ('bulk', 'state') else UOM_MEDIA
+            kind = None if media == 'application/json' else route[1]
         accept = ','.join(self.headers.get_all('Accept', ['*/*']))
         if not accepts(accept, media, kind):
             return self.respond(406)
@@ -193,6 +205,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == 'DELETE':
             self.server.sessions.remove(tokens[0])
             return self.respond(204, b'', 'text/plain')
+        if route:
+            content_type = media if kind is None else f'{media}; type={kind}'
+            return self.respond(200, render(route), content_type)
         return self.respond(200, self.server.feed, f'{media}; type=ManagementConsole')
 
     def logon(self, size):

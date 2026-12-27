@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 from support import Fixture, running
@@ -13,7 +14,8 @@ PIN = '65db2d3f782fe48074b32210c5839ea3fee66981'
 
 
 class CLITests(unittest.TestCase):
-    def test_pinned_console_twice_with_verified_tls_and_bad_logon(self):
+    @contextmanager
+    def pinned_client(self, fixture):
         try:
             consumer = Path(os.environ['HMC_SIM_CLIENT_REPO']).resolve(strict=True)
             python = Path(os.environ['HMC_SIM_CLIENT_PYTHON']).absolute()
@@ -23,7 +25,7 @@ class CLITests(unittest.TestCase):
         revision = subprocess.run(['git', '-C', str(consumer), 'rev-parse', f'{PIN}^{{commit}}'],
                                   check=True, capture_output=True, text=True, timeout=5)
         self.assertEqual(revision.stdout.strip(), PIN)
-        with tempfile.TemporaryDirectory(prefix='hmc-sim-cli-') as directory, running() as fixture:
+        with tempfile.TemporaryDirectory(prefix='hmc-sim-cli-') as directory:
             root = Path(directory)
             archive = root / 'consumer.zip'
             subprocess.run(['git', '-C', str(consumer), 'archive', '--format=zip',
@@ -41,10 +43,17 @@ class CLITests(unittest.TestCase):
                                    cwd=root, env=env, check=True, capture_output=True,
                                    text=True, timeout=10)
             self.assertEqual(probe.stdout.strip(), f'{archive}/hmcpctl/__init__.py')
-            command = [str(python), '-m', 'hmcpctl', 'console', 'info', '--json']
+
+            def run(*arguments):
+                return subprocess.run([str(python), '-m', 'hmcpctl', *arguments], cwd=root,
+                                      env=env, capture_output=True, text=True, timeout=15)
+
+            yield root, env, run
+
+    def test_pinned_console_twice_with_verified_tls_and_bad_logon(self):
+        with running() as fixture, self.pinned_client(fixture) as (root, env, run):
             for _ in range(2):
-                result = subprocess.run(command, cwd=root, env=env, capture_output=True,
-                                        text=True, timeout=15)
+                result = run('console', 'info', '--json')
                 self.assertEqual(result.returncode, 0, 'pinned CLI console command failed')
                 info = json.loads(result.stdout)
                 self.assertEqual(info['ResourceType'], 'ManagementConsole')
@@ -55,8 +64,7 @@ class CLITests(unittest.TestCase):
                             ['PUT logon 200', 'GET console 200', 'DELETE logon 204'] * 2,
                             'unexpected CLI protocol trace')
             env['HMC_PASSWORD'] = 'wrong-password'
-            rejected = subprocess.run(command, cwd=root, env=env, capture_output=True,
-                                      text=True, timeout=15)
+            rejected = run('console', 'info', '--json')
             self.assertNotEqual(rejected.returncode, 0)
             self.assertTrue(fixture.log.read_text().endswith('PUT logon 403\n'))
             env['HMC_PASSWORD'] = fixture.credentials['password']
@@ -66,11 +74,79 @@ class CLITests(unittest.TestCase):
             env['HMC_CA_BUNDLE'] = str(other.cert)
             env['SSL_CERT_FILE'] = str(other.cert)
             trace = fixture.log.read_text()
-            wrong_trust = subprocess.run(command, cwd=root, env=env, capture_output=True,
-                                         text=True, timeout=15)
+            wrong_trust = run('console', 'info', '--json')
             self.assertNotEqual(wrong_trust.returncode, 0)
             self.assertTrue('certificate verify failed' in wrong_trust.stderr.lower(),
                             'wrong trust must fail at certificate verification')
             self.assertTrue(fixture.log.read_text() == trace, 'TLS refusal reached HTTP')
             for secret in (env['HMC_USER'], fixture.credentials['password'], 'wrong-password'):
                 self.assertFalse(secret in fixture.log.read_text(), 'sensitive diagnostic detected')
+
+    def test_pinned_inventory(self):
+        with running() as fixture, self.pinned_client(fixture) as (_, _, run):
+            result = run('systems', 'list', '--json')
+            self.assertEqual(result.returncode, 0,
+                             'pinned CLI systems list failed: ' + fixture.log.read_text())
+            systems = json.loads(result.stdout)
+            self.assertEqual(len(systems), 1)
+            system = systems[0]
+            self.assertEqual(system['ResourceType'], 'ManagedSystem')
+            self.assertEqual(system['Resource']['SystemName'], 'sys-R1')
+            self.assertEqual(system['Resource']['State'], 'operating')
+            parent = '/rest/api/uom/ManagedSystem/' + system['UUID']
+            self.assertEqual(fixture.log.read_text().splitlines(),
+                             ['PUT logon 200', 'GET systems-bulk 200', 'GET system 200',
+                              'DELETE logon 204'])
+            result = run('console', 'info', '--json')
+            self.assertEqual(result.returncode, 0)
+            console = json.loads(result.stdout)['Resource']
+            self.assertEqual(console['ManagedSystems']['link']['href'], parent)
+            scoped = run('lpars', 'list', '--system', system['UUID'], '--json')
+            self.assertEqual(scoped.returncode, 0)
+            listing = json.loads(scoped.stdout)
+            self.assertEqual(listing['unreadable_systems'], [])
+            self.assertEqual(len(listing['entries']), 1)
+            lpar = listing['entries'][0]
+            self.assertEqual(lpar['ResourceType'], 'LogicalPartition')
+            self.assertEqual(lpar['Resource']['AssociatedManagedSystem']['link']['href'], parent)
+            before = len(fixture.log.read_text().splitlines())
+            fleet = run('lpars', 'list', '--json')
+            self.assertEqual(fleet.returncode, 0)
+            self.assertNotIn('reading each managed system instead', fleet.stderr)
+            self.assertEqual(fixture.log.read_text().splitlines()[before:],
+                             ['PUT logon 200', 'GET systems-bulk 200', 'GET lpars-bulk 200',
+                              'DELETE logon 204'])
+            bulk = json.loads(fleet.stdout)
+            self.assertEqual(bulk['unreadable_systems'], [])
+            self.assertEqual(len(bulk['entries']), 1)
+            item = bulk['entries'][0]
+            self.assertEqual(item['UUID'], lpar['UUID'])
+            self.assertEqual(item['ResourceType'], 'LogicalPartition')
+            self.assertEqual(item['ManagedSystem'],
+                             {'UUID': system['UUID'], 'SystemName': 'sys-R1'})
+            self.assertEqual(item['Resource']['AssociatedManagedSystem'], parent)
+            shown = run('lpars', 'show', lpar['UUID'], '--json')
+            self.assertEqual(shown.returncode, 0)
+            self.assertEqual(json.loads(shown.stdout), lpar)
+            state = run('lpars', 'state', lpar['UUID'])
+            self.assertEqual(state.returncode, 0)
+            self.assertEqual(state.stdout.strip(), 'not activated')
+            for key, value in (('PartitionName', 'lpar-L1'), ('PartitionID', '1'),
+                               ('PartitionType', 'AIX/Linux'),
+                               ('PartitionState', state.stdout.strip())):
+                self.assertEqual(lpar['Resource'][key], value)
+                self.assertEqual(str(item['Resource'][key]), value)
+            result = run('vios', 'list', '--json')
+            self.assertEqual(result.returncode, 0)
+            vios = json.loads(result.stdout)
+            self.assertEqual(vios['unreadable_systems'], [])
+            self.assertEqual(len(vios['entries']), 1)
+            entry = vios['entries'][0]
+            self.assertEqual(entry['ResourceType'], 'VirtualIOServer')
+            self.assertEqual(entry['ManagedSystem'], item['ManagedSystem'])
+            self.assertEqual(entry['Resource']['AssociatedManagedSystem']['link']['href'], parent)
+            for key, value in (('PartitionName', 'vios-V1'), ('PartitionID', '2'),
+                               ('PartitionType', 'Virtual IO Server'),
+                               ('PartitionState', 'running')):
+                self.assertEqual(entry['Resource'][key], value)
+            self.assertEqual(len({system['UUID'], lpar['UUID'], entry['UUID']}), 3)
