@@ -83,6 +83,12 @@ class JobClockTests(unittest.TestCase):
         self.assertEqual(job_fields(render_job(on))['id'], on.id)
         self.assertEqual(job_fields(render_job(on, submission=True))['uuid'], on.submission_uuid)
         self.assertEqual(job_fields(render_job(on))['uuid'], on.read_uuid)
+        terminal = ET.fromstring(render_job(on))
+        parameters = {item.findtext('w:ParameterName', namespaces=NS):
+                      item.findtext('w:ParameterValue', namespaces=NS)
+                      for item in terminal.findall('.//w:Results/w:JobParameter', NS)}
+        self.assertEqual(parameters['returnCode'], '0')
+        self.assertTrue(parameters['result'])
         off = jobs.submit('PowerOff')
         self.assertNotEqual(off.id, on.id)
         self.now = 103.0
@@ -144,9 +150,17 @@ class JobProtocolTests(unittest.TestCase):
                           valid.replace(operation.encode(), b'OtherOperation'),
                           b'<!DOCTYPE x [<!ENTITY e "x">]>' + valid,
                           valid.decode().encode('utf-16')]
-                for name, value in DEFAULTS[operation].items():
-                    bodies.append(valid.replace(value.encode() + b'</ns0:ParameterValue>',
-                                                b'wrong</ns0:ParameterValue>', 1))
+                for name in DEFAULTS[operation]:
+                    root = ET.fromstring(valid)
+                    item = next(item for item in root.findall('.//w:JobParameter', NS)
+                                if item.findtext('w:ParameterName', namespaces=NS) == name)
+                    item.find('w:ParameterValue', NS).text = 'wrong'
+                    bodies.append(ET.tostring(root))
+                for name in ('RequestedOperation', 'JobParameters', 'OperationName',
+                             'GroupName', 'ProgressType', 'ParameterName', 'ParameterValue'):
+                    root = ET.fromstring(valid)
+                    root.find('.//w:' + name, NS).tag = name
+                    bodies.append(ET.tostring(root))
                 for kind in ('RequestedOperation', 'JobParameters', 'OperationName',
                              'GroupName', 'JobParameter', 'ParameterName', 'ParameterValue'):
                     for mutation in ('duplicate', 'missing', 'nested'):

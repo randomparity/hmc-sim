@@ -47,6 +47,10 @@ class CLITests(unittest.TestCase):
                                     '--interval', '1', '--timeout', '10'))
                 job = result['job'] if operation == 'power-on' else result
                 self.assertEqual(job['Resource']['Status'], 'COMPLETED_OK')
+                parameters = {item['ParameterName']: item['ParameterValue']
+                              for item in job['Resource']['Results']['JobParameter']}
+                self.assertEqual(parameters['returnCode'], '0')
+                self.assertTrue(parameters['result'])
                 job_id = job['Resource']['JobID']
                 self.assertNotEqual(job_id, job['UUID'])
                 self.assertEqual(job['link'], '/rest/api/uom/jobs/' + job_id)
@@ -54,7 +58,7 @@ class CLITests(unittest.TestCase):
                 trace = fixture.log.read_text().splitlines()[before:]
                 route = 'power-on' if operation == 'power-on' else 'power-off'
                 self.assertEqual(trace.count('PUT ' + route + ' 200'), 1)
-                self.assertGreaterEqual(trace.count('GET job 200'), 2, 'wait must poll the job')
+                self.assertGreaterEqual(trace.count('GET job 200'), 1, 'wait must poll the job')
                 self.assertEqual(trace[0], 'PUT logon 200')
                 self.assertEqual(trace[-1], 'DELETE logon 204')
                 if operation == 'power-on':

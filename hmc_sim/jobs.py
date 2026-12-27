@@ -37,6 +37,8 @@ def children(node):
 def fields(node, required, optional=()):
     result = {}
     for child in children(node):
+        if not child.tag.startswith(f'{{{WEB}}}'):
+            raise ValueError('wrong field namespace')
         name = child.tag.removeprefix(f'{{{WEB}}}')
         if name not in (*required, *optional) or name in result:
             raise ValueError('unknown or duplicate field')
