@@ -170,11 +170,12 @@ class Handler(BaseHTTPRequestHandler):
         if len(lengths) > 1 or (lengths and not lengths[0].isascii()):
             return self.respond(400)
         text = lengths[0] if lengths else '0'
-        if not text.isdecimal() or len(text) > 9:
+        if not text.isdecimal():
             return self.respond(400)
-        size = int(text)
-        if size > MAX_BODY:
+        text = text.lstrip('0') or '0'
+        if len(text) > len(str(MAX_BODY)) or int(text) > MAX_BODY:
             return self.respond(413)
+        size = int(text)
         if not logon and size:
             return self.respond(400)
         media = UOM_MEDIA if self.path == CONSOLE else MEDIA

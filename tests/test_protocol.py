@@ -89,6 +89,22 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(fixture.logon()[0], 200)
             self.assertFalse('hidden' in fixture.log.read_text(), 'request target leaked')
 
+    def test_padded_decimal_content_length(self):
+        with running() as fixture:
+            headers = {'Content-Type': f'{MEDIA}; type=LogonRequest'}
+            for length in ('0000016385', '9' * 5000, '0' * 5000 + '16385'):
+                with self.subTest(kind='oversized', digits=len(length)):
+                    response = fixture.request('PUT', LOGON, headers=headers | {
+                        'Content-Length': length})
+                    self.assertEqual(response[0], 413)
+            body = fixture.body()
+            response = fixture.request('PUT', LOGON, body, headers=headers | {
+                'Content-Length': '0' * 5000 + str(len(body))})
+            self.assertEqual(response[0], 200)
+            for length in ('0' * 5000 + 'x', '+16385'):
+                self.assertEqual(fixture.request('PUT', LOGON, headers=headers | {
+                    'Content-Length': length})[0], 400)
+
     def test_wrong_trust_and_stalled_handshake_are_bounded(self):
         with running() as fixture:
             with self.assertRaises(ssl.SSLCertVerificationError):
