@@ -11,6 +11,7 @@ NS = {'a': 'http://www.w3.org/2005/Atom',
       'u': 'http://www.ibm.com/xmlns/systems/power/firmware/uom/mc/2012_10/'}
 SYSTEM = BASE + 'ManagedSystem/33333333-3333-4333-8333-333333333333'
 LPAR = BASE + 'LogicalPartition/11111111-1111-4111-8111-111111111111'
+VIOS_ID = '22222222-2222-4222-8222-222222222222'
 
 
 class InventoryTests(unittest.TestCase):
@@ -71,7 +72,9 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(vios_root.tag, '{' + NS['a'] + '}feed')
         entries = vios_root.findall('a:entry', NS)
         self.assertEqual(len(entries), 1)
-        vios_id = entries[0].findtext('a:id', namespaces=NS).removeprefix('urn:uuid:')
+        atom_id = entries[0].findtext('a:id', namespaces=NS)
+        self.assertEqual(atom_id, 'urn:uuid:' + VIOS_ID)
+        vios_id = atom_id.removeprefix('urn:uuid:')
         self.assertEqual(len({console_id, system['UUID'], lpar['UUID'], vios_id}), 4)
         for key, value in (('PartitionName', 'vios-V1'), ('PartitionState', 'running'),
                            ('PartitionID', '2'), ('PartitionType', 'Virtual IO Server')):
@@ -118,7 +121,7 @@ class InventoryTests(unittest.TestCase):
                 self.assertEqual(fixture.request('GET', path, token=token,
                                  headers={'Accept': 'text/plain'})[0], 406)
             for path in (BASE + 'ManagedSystem/99999999-9999-4999-8999-999999999999',
-                         BASE + 'LogicalPartition/22222222-2222-4222-8222-222222222222',
+                         BASE + 'LogicalPartition/' + VIOS_ID,
                          BASE + 'ManagedSystem/11111111-1111-4111-8111-111111111111'
                          '/LogicalPartition',
                          BASE + 'LogicalPartition/quick/all'):
