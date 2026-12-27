@@ -119,6 +119,63 @@ class JobClockTests(unittest.TestCase):
         self.assert_state('running')
         self.assertIsNotNone(jobs.submit('PowerOff'))
 
+    def test_http_conflict_and_terminal_delete_negotiation(self):
+        from contextlib import redirect_stderr
+        from email.message import Message
+        from io import BytesIO, StringIO
+        from types import SimpleNamespace
+        from hmc_sim.server import Handler
+
+        jobs = self.setup_jobs()
+        server = SimpleNamespace(jobs=jobs, inventory=self.inventory,
+                                 sessions={'session-A', 'session-B'})
+
+        def exchange(method, path, body=b'', accept='*/*', token='session-A'):
+            handler = Handler.__new__(Handler)
+            handler.server, handler.headers = server, Message()
+            handler.headers['X-API-Session'] = token
+            handler.headers['Content-Length'] = str(len(body))
+            handler.headers['Content-Type'] = HEADERS['Content-Type']
+            handler.headers['Accept'] = accept
+            handler.rfile, handler.wfile = BytesIO(body), BytesIO()
+            handler.request_version, handler.command = 'HTTP/1.1', method
+            handler.requestline, handler.path = method + ' fixture', path
+            with redirect_stderr(StringIO()):
+                handler.route()
+            response = handler.wfile.getvalue()
+            headers, _, payload = response.partition(b'\r\n\r\n')
+            return int(headers.split(b'\r\n', 1)[0].split()[1]), payload
+
+        for operation, expected, cleanup in (('PowerOn', 'running', 'text/*'),
+                                             ('PowerOff', 'not activated', '*/*')):
+            status, body = exchange('PUT', LPAR + '/do/' + operation, request_body(operation))
+            self.assertEqual(status, 200)
+            submitted = job_fields(body)
+            self.assertEqual(submitted['status'], 'NOT_STARTED')
+            path = BASE + 'jobs/' + submitted['id']
+            for elapsed in (0.0, 0.5):
+                self.now += elapsed
+                for conflicting in DEFAULTS:
+                    status, _ = exchange('PUT', LPAR + '/do/' + conflicting,
+                                         request_body(conflicting), token='session-B')
+                    self.assertEqual(status, 409)
+                self.assertEqual(exchange('DELETE', path, token='session-B')[0], 409)
+            self.now += 1.0
+            status, body = exchange('GET', path, accept=MEDIA, token='session-B')
+            self.assertEqual(status, 200)
+            self.assertEqual(job_fields(body)['status'], 'COMPLETED_OK')
+            self.assertEqual(job_fields(body)['id'], submitted['id'])
+            self.assert_state(expected)
+            for accept in ('application/*', 'text/plain;q=0, text/*;q=0.8',
+                           'text/*;q=0, */*;q=0.8'):
+                self.assertEqual(exchange('DELETE', path, accept=accept)[0], 406)
+                status, body = exchange('GET', path, accept=MEDIA, token='session-B')
+                self.assertEqual(status, 200)
+                self.assertEqual(job_fields(body)['status'], 'COMPLETED_OK')
+            self.assertEqual(exchange('DELETE', path, accept=cleanup), (204, b''))
+            self.assertEqual(exchange('GET', path, accept=MEDIA)[0], 404)
+            self.assert_state(expected)
+
 
 class JobProtocolTests(unittest.TestCase):
     def submit(self, fixture, token, operation='PowerOn', body=None, headers=None, path=None):
@@ -203,7 +260,9 @@ class JobProtocolTests(unittest.TestCase):
                                       (HEADERS | {'Transfer-Encoding': 'chunked'}, 400)):
                     response = self.submit(fixture, token, operation, headers=headers)
                     self.assertEqual(response[0], code)
-                self.assertEqual(self.submit(fixture, token, operation, body=b'x' * 16385)[0], 413)
+                oversized = HEADERS | {'Content-Length': '16385'}
+                self.assertEqual(self.submit(fixture, token, operation, body=b'',
+                                              headers=oversized)[0], 413)
                 for wrong in (path.replace(LPAR_ID, 'missing'), path.replace('do/', 'do/Other'),
                               path.replace('LogicalPartition', 'VirtualIOServer')):
                     self.assertEqual(self.submit(fixture, token, operation, path=wrong)[0], 404)

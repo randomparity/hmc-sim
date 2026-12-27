@@ -61,6 +61,7 @@ def media_matches(value, expected, kind=None):
 
 def accepts(value, expected, kind=None):
     matches = []
+    wildcard = expected.split('/', 1)[0] + '/*'
     for part in value.split(','):
         message = Message()
         message['Content-Type'] = part.strip()
@@ -70,9 +71,9 @@ def accepts(value, expected, kind=None):
             continue
         media = message.get_content_type()
         typed = message.get_param('type')
-        if (0 <= quality <= 1 and media in (expected, 'application/*', '*/*')
+        if (0 <= quality <= 1 and media in (expected, wildcard, '*/*')
                 and (typed is None or typed == kind)):
-            specificity = (2 if media == expected else int(media == 'application/*'))
+            specificity = (2 if media == expected else int(media == wildcard))
             matches.append((specificity, int(typed is not None), quality))
     return max(matches, default=(0, 0, 0))[2] > 0
 
