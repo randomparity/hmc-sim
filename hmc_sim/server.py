@@ -1,6 +1,7 @@
 """Bounded loopback-only HTTPS session and console fixture."""
 
 import hmac
+import re
 import secrets
 import socket
 import sys
@@ -59,22 +60,90 @@ def media_matches(value, expected, kind=None):
             and (kind is None or message.get_param('type') == kind))
 
 
+_HTTP_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HTTP_QUALITY = re.compile(r'(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)')
+
+
+def _accept_fields(value):
+    ranges, fields = [], []
+    start = 0
+    quoted = escaped = False
+    for index, character in enumerate(value):
+        if escaped:
+            escaped = False
+        elif quoted and character == '\\':
+            escaped = True
+        elif character == '"':
+            quoted = not quoted
+        elif not quoted and character in ',;':
+            fields.append(value[start:index].strip(' \t'))
+            start = index + 1
+            if character == ',':
+                ranges.append(fields)
+                fields = []
+    if quoted or escaped:
+        return []
+    fields.append(value[start:].strip(' \t'))
+    ranges.append(fields)
+    return ranges
+
+
+def _accept_parameter(field):
+    name, separator, value = field.partition('=')
+    name, value = name.strip(' \t').lower(), value.strip(' \t')
+    if not separator or not _HTTP_TOKEN.fullmatch(name):
+        return None
+    if _HTTP_TOKEN.fullmatch(value):
+        return name, value
+    if len(value) < 2 or value[0] != '"' or value[-1] != '"':
+        return None
+    decoded = []
+    index, end = 1, len(value) - 1
+    while index < end:
+        character = value[index]
+        if character == '\\':
+            index += 1
+            if index >= end:
+                return None
+            character = value[index]
+        elif character == '"':
+            return None
+        if character != '\t' and not (32 <= ord(character) <= 126 or 128 <= ord(character) <= 255):
+            return None
+        decoded.append(character)
+        index += 1
+    return name, ''.join(decoded)
+
+
 def accepts(value, expected, kind=None):
     matches = []
     wildcard = expected.split('/', 1)[0] + '/*'
-    for part in value.split(','):
-        message = Message()
-        message['Content-Type'] = part.strip()
-        try:
-            quality = float(message.get_param('q', '1'))
-        except ValueError:
+    available = {} if kind is None else {'type': kind}
+    for fields in _accept_fields(value):
+        if fields == ['']:
             continue
-        media = message.get_content_type()
-        typed = message.get_param('type')
-        if (0 <= quality <= 1 and media in (expected, wildcard, '*/*')
-                and (typed is None or typed == kind)):
-            specificity = (2 if media == expected else int(media == wildcard))
-            matches.append((specificity, int(typed is not None), quality))
+        major, separator, subtype = fields[0].lower().partition('/')
+        if (not separator or not _HTTP_TOKEN.fullmatch(major)
+                or not _HTTP_TOKEN.fullmatch(subtype) or (major == '*' and subtype != '*')):
+            return False
+        parameters = {}
+        for field in fields[1:]:
+            if not field:
+                continue
+            parameter = _accept_parameter(field)
+            if parameter is None or parameter[0] in parameters:
+                return False
+            parameters[parameter[0]] = parameter[1]
+        weight = parameters.pop('q', '1')
+        if not _HTTP_QUALITY.fullmatch(weight):
+            return False
+        whole, _, fraction = weight.partition('.')
+        quality = int(whole) * 1000 + int((fraction + '000')[:3])
+        media = major + '/' + subtype
+        if (media in (expected, wildcard, '*/*')
+                and all(available.get(name) == item for name, item in parameters.items())):
+            specificity = 2 if media == expected else int(media == wildcard)
+            matches.append((specificity, len(parameters), quality))
     return max(matches, default=(0, 0, 0))[2] > 0
 
 

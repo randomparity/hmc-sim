@@ -136,7 +136,9 @@ class JobClockTests(unittest.TestCase):
             handler.headers['X-API-Session'] = token
             handler.headers['Content-Length'] = str(len(body))
             handler.headers['Content-Type'] = HEADERS['Content-Type']
-            handler.headers['Accept'] = accept
+            values = (accept,) if isinstance(accept, str) else accept
+            for value in values:
+                handler.headers['Accept'] = value
             handler.rfile, handler.wfile = BytesIO(body), BytesIO()
             handler.request_version, handler.command = 'HTTP/1.1', method
             handler.requestline, handler.path = method + ' fixture', path
@@ -146,7 +148,7 @@ class JobClockTests(unittest.TestCase):
             headers, _, payload = response.partition(b'\r\n\r\n')
             return int(headers.split(b'\r\n', 1)[0].split()[1]), payload
 
-        for operation, expected, cleanup in (('PowerOn', 'running', 'text/*'),
+        for operation, expected, cleanup in (('PowerOn', 'running', ('application/json', 'text/*')),
                                              ('PowerOff', 'not activated', '*/*')):
             status, body = exchange('PUT', LPAR + '/do/' + operation, request_body(operation))
             self.assertEqual(status, 200)
@@ -167,7 +169,13 @@ class JobClockTests(unittest.TestCase):
             self.assertEqual(job_fields(body)['id'], submitted['id'])
             self.assert_state(expected)
             for accept in ('application/*', 'text/plain;q=0, text/*;q=0.8',
-                           'text/*;q=0, */*;q=0.8'):
+                           'text/*;q=0, */*;q=0.8',
+                           'text/plain;q=0,application/json;profile="a,b"',
+                           'application/json,',
+                           r'text/plain;profile="a\",b";q=0',
+                           r'text/plain;q=0,application/json;profile="a\\"',
+                           'text/plain;q=nan,*/*;q=1',
+                           ('text/plain;q=0', 'application/json;profile="a,b"')):
                 self.assertEqual(exchange('DELETE', path, accept=accept)[0], 406)
                 status, body = exchange('GET', path, accept=MEDIA, token='session-B')
                 self.assertEqual(status, 200)
