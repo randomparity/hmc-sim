@@ -236,14 +236,22 @@ class CLITests(unittest.TestCase):
         for scenario, expected in (('job-error', 'COMPLETED_WITH_ERROR'),
                                    ('activation-error', 'COMPLETED_OK')):
             with self.subTest(scenario=scenario):
-                outputs = []
                 with running('--scenario', scenario) as fixture:
                     old_token = fixture.token()
+                    private_values = (*fixture.credentials.values(), old_token, 'X-API-Session')
+                    active = fixture
+
+                    def capture(*arguments):
+                        result = run(*arguments)
+                        diagnostics = result.stdout + result.stderr + active.log.read_text()
+                        self.assertFalse(any(value in diagnostics for value in private_values),
+                                         'sensitive diagnostic detected')
+                        return result
+
                     with self.pinned_client(fixture) as (_, env, run):
                         self.assertNotIn('HMC_AUTHORIZE_POWER_OPERATIONS', env)
-                        result = run('lpars', 'power-on', LPAR_ID, '--wait', '--yes',
-                                     '--interval', '1', '--timeout', '10')
-                        outputs.append(result.stdout + result.stderr)
+                        result = capture('lpars', 'power-on', LPAR_ID, '--wait', '--yes',
+                                         '--interval', '1', '--timeout', '10')
                         trace = fixture.log.read_text().splitlines()[1:]
                         self.assertEqual(trace.count('PUT power-on 200'), 1)
                         self.assertGreaterEqual(trace.count('GET job 200'), 1)
@@ -267,8 +275,7 @@ class CLITests(unittest.TestCase):
                             self.assertIn('activation failed', diagnostic)
                             self.assertEqual(trace.count('GET lpar-state 200'), 2)
                             self.assertEqual(trace[-2], 'GET lpar-state 200')
-                        shown = run('jobs', 'show', job_id)
-                        outputs.append(shown.stdout + shown.stderr)
+                        shown = capture('jobs', 'show', job_id)
                         self.assertEqual(shown.returncode, 0, shown.stderr)
                         outcome = json.loads(shown.stdout)
                         self.assertTrue(outcome['found'])
@@ -282,8 +289,7 @@ class CLITests(unittest.TestCase):
                             self.assertEqual(outcome['error'], ERROR_DATA)
                         else:
                             self.assertNotIn('ErrorData', values)
-                        state = run('lpars', 'state', LPAR_ID)
-                        outputs.append(state.stdout + state.stderr)
+                        state = capture('lpars', 'state', LPAR_ID)
                         self.assertEqual(state.returncode, 0, state.stderr)
                         self.assertEqual(state.stdout.strip(), 'error')
                     for path, route in Inventory().routes.items():
@@ -295,29 +301,35 @@ class CLITests(unittest.TestCase):
                             route = expected_route
                         self.assertEqual(body, render(route))
                     logs = fixture.log.read_text()
-                    for line in logs.splitlines():
-                        self.assertRegex(line, r'^(PUT|GET|DELETE) [a-z-]+ (200|204)$')
-                    for secret in (*fixture.credentials.values(), old_token, 'X-API-Session'):
-                        self.assertFalse(secret in logs + ''.join(outputs),
-                                         'sensitive diagnostic detected')
+                    self.assertFalse(any(value in logs for value in private_values),
+                                     'sensitive diagnostic detected')
+                    self.assertTrue(all(re.fullmatch(r'(PUT|GET|DELETE) [a-z-]+ (200|204)', line)
+                                        for line in logs.splitlines()),
+                                    'unexpected server diagnostic')
                 with running() as restarted, self.pinned_client(restarted) as (_, _, run):
                     self.assertEqual(restarted.request('GET', '/rest/api/uom/jobs/' + job_id,
                                                        token=old_token)[0], 403)
                     token = restarted.token()
                     self.assertTrue(token != old_token, 'restart reused session token')
+                    active = restarted
+                    private_values += (*restarted.credentials.values(), token)
                     for path, route in Inventory().routes.items():
                         status, _, body = restarted.request('GET', path, token=token)
                         self.assertEqual(status, 200)
                         self.assertEqual(body, render(route))
-                    missing = run('jobs', 'show', job_id)
+                    missing = capture('jobs', 'show', job_id)
                     self.assertEqual(missing.returncode, 1)
                     self.assertIn('not found', missing.stderr)
                     self.assertIn('GET job 404', restarted.log.read_text())
                     for operation, state in (('power-on', 'running'),
                                              ('power-off', 'not activated')):
-                        result = run('lpars', operation, LPAR_ID, '--wait', '--yes',
-                                     '--interval', '1', '--timeout', '10')
+                        result = capture('lpars', operation, LPAR_ID, '--wait', '--yes',
+                                         '--interval', '1', '--timeout', '10')
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        observed = run('lpars', 'state', LPAR_ID)
+                        observed = capture('lpars', 'state', LPAR_ID)
                         self.assertEqual(observed.returncode, 0, observed.stderr)
                         self.assertEqual(observed.stdout.strip(), state)
+                    self.assertTrue(all(re.fullmatch(r'(PUT|GET|DELETE) [a-z-]+ (200|204|403|404)',
+                                                    line)
+                                        for line in restarted.log.read_text().splitlines()),
+                                    'unexpected server diagnostic')
